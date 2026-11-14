@@ -42,6 +42,19 @@ export function App() {
 	const [token, setToken] = useState("");
 	const [loginErr, setLoginErr] = useState("");
 
+	// 视口响应式（R25/R26）：三栏布局在窄窗保不住最小宽度——<820px 藏右栏
+	// （桌面信息属次要，收件箱/设置仍是全页视图），<640px 左栏收成图标轨
+	// （bot 名与操作藏起，chat-demo 折叠侧栏同模式）。列宽拖拽只在三栏
+	// 完整时可用。hooks 必须在所有条件 return 之前（React 规则）。
+	const [viewport, setViewport] = useState(() => window.innerWidth);
+	useEffect(() => {
+		const onResize = () => setViewport(window.innerWidth);
+		window.addEventListener("resize", onResize);
+		return () => window.removeEventListener("resize", onResize);
+	}, []);
+	const narrow = viewport < 820;
+	const rail = viewport < 640;
+
 	const reloadBots = useCallback(async (selectId?: string) => {
 		const list = await listBots();
 		setBots(list);
@@ -157,12 +170,22 @@ export function App() {
 	}
 
 	return (
-		<div className="grid h-dvh" style={{ gridTemplateColumns: `${columns.widths.left}px minmax(0, 1fr) ${columns.widths.right}px` }}>
-			<aside className="relative min-h-0 border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
+		<div
+			className="grid h-dvh"
+			style={{
+				gridTemplateColumns: rail
+					? "56px minmax(0, 1fr)"
+					: narrow
+						? `${columns.widths.left}px minmax(0, 1fr)`
+						: `${columns.widths.left}px minmax(0, 1fr) ${columns.widths.right}px`,
+			}}
+		>
+			<aside className="relative min-h-0 overflow-hidden border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
 				<BotList
 					bots={bots}
 					currentBotId={currentBotId}
 					busyBotIds={busyBotIds}
+					compact={rail}
 					onSelect={setCurrentBotId}
 					onNew={() => setForm({ open: true, bot: null })}
 					onEdit={(bot) => setForm({ open: true, bot })}
@@ -179,13 +202,15 @@ export function App() {
 						setView("settings");
 					}}
 				/>
-				<button
-					type="button"
-					aria-hidden
-					tabIndex={-1}
-					onPointerDown={columns.startDrag("left")}
-					className="absolute inset-y-0 right-0 z-10 w-1.5 cursor-col-resize transition-colors duration-150 hover:bg-primary/25"
-				/>
+				{!rail && !narrow ? (
+					<button
+						type="button"
+						aria-hidden
+						tabIndex={-1}
+						onPointerDown={columns.startDrag("left")}
+						className="absolute inset-y-0 right-0 z-10 w-1.5 cursor-col-resize transition-colors duration-150 hover:bg-primary/25"
+					/>
+				) : null}
 			</aside>
 
 			<main className="flex min-h-0 min-w-0 flex-col bg-background">
@@ -265,15 +290,22 @@ export function App() {
 				) : null}
 			</main>
 
-			<aside className="relative min-h-0 border-l border-sidebar-border bg-sidebar text-sidebar-foreground">
+			<aside
+				className={cn(
+					"relative min-h-0 border-l border-sidebar-border bg-sidebar text-sidebar-foreground",
+					narrow && "hidden",
+				)}
+			>
 				<Desktop bot={currentBot} onUnauthorized={onUnauthorized} onBotUpdated={() => void reloadBots().catch(() => {})} />
-				<button
-					type="button"
-					aria-hidden
-					tabIndex={-1}
-					onPointerDown={columns.startDrag("right")}
-					className="absolute inset-y-0 left-0 z-10 w-1.5 cursor-col-resize transition-colors duration-150 hover:bg-primary/25"
-				/>
+				{!narrow ? (
+					<button
+						type="button"
+						aria-hidden
+						tabIndex={-1}
+						onPointerDown={columns.startDrag("right")}
+						className="absolute inset-y-0 left-0 z-10 w-1.5 cursor-col-resize transition-colors duration-150 hover:bg-primary/25"
+					/>
+				) : null}
 			</aside>
 
 			{form.open ? (

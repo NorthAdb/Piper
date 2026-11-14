@@ -16,6 +16,8 @@ export type BotListProps = {
 	bots: Bot[];
 	currentBotId: string | null;
 	busyBotIds: ReadonlySet<string>;
+	// 紧凑轨（R26 响应式，<640px 视口）：只留头像与状态点，文字与次级操作藏起
+	compact?: boolean;
 	onSelect: (id: string) => void;
 	onNew: () => void;
 	onEdit: (bot: Bot) => void;
@@ -24,17 +26,24 @@ export type BotListProps = {
 	onOpenNotifications: () => void;
 };
 
-export function BotList({ bots, currentBotId, busyBotIds, onSelect, onNew, onEdit, onOpenInbox, onOpenSettings, onOpenNotifications }: BotListProps) {
+export function BotList({ bots, currentBotId, busyBotIds, compact = false, onSelect, onNew, onEdit, onOpenInbox, onOpenSettings, onOpenNotifications }: BotListProps) {
 	const [approvals, setApprovals] = useState<InboxItem[]>([]);
 	const [notifUnread, setNotifUnread] = useState(0);
 
+	// 徽标轮询（R27）：收件箱与通知计数每 30 秒刷新——对话里批准工具、
+	// 例程完成产生的变化不用切页才看见。
 	useEffect(() => {
-		listApprovals()
-			.then(({ approvals: pending }) => setApprovals(pending))
-			.catch(() => setApprovals([]));
-		getNotifications()
-			.then((r) => setNotifUnread(r.unread))
-			.catch(() => setNotifUnread(0));
+		const refresh = () => {
+			listApprovals()
+				.then(({ approvals: pending }) => setApprovals(pending))
+				.catch(() => setApprovals([]));
+			getNotifications()
+				.then((r) => setNotifUnread(r.unread))
+				.catch(() => setNotifUnread(0));
+		};
+		refresh();
+		const t = setInterval(refresh, 30000);
+		return () => clearInterval(t);
 	}, []);
 
 	return (
@@ -43,20 +52,24 @@ export function BotList({ bots, currentBotId, busyBotIds, onSelect, onNew, onEdi
 				<span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
 					<BotIcon className="size-4.5" />
 				</span>
-				<div className="min-w-0 flex-1 leading-tight">
-					<div className="truncate text-sm font-semibold tracking-tight">Piper</div>
-					<div className="truncate text-xs text-muted-foreground">Personal Agent 控制台</div>
-				</div>
+				{!compact ? (
+					<div className="min-w-0 flex-1 leading-tight">
+						<div className="truncate text-sm font-semibold tracking-tight">Piper</div>
+						<div className="truncate text-xs text-muted-foreground">Personal Agent 控制台</div>
+					</div>
+				) : null}
 				<Button type="button" size="icon-sm" variant="ghost" title="新建 Bot" onClick={onNew}>
 					<PlusIcon />
 					<span className="sr-only">新建 Bot</span>
 				</Button>
 			</div>
 
-			<div className="flex items-center justify-between px-4 pt-1 pb-2">
-				<span className="text-[11px] font-medium tracking-[0.08em] text-muted-foreground uppercase">Bots</span>
-				<span className="text-[11px] text-muted-foreground tabular-nums">{bots.length}</span>
-			</div>
+			{!compact ? (
+				<div className="flex items-center justify-between px-4 pt-1 pb-2">
+					<span className="text-[11px] font-medium tracking-[0.08em] text-muted-foreground uppercase">Bots</span>
+					<span className="text-[11px] text-muted-foreground tabular-nums">{bots.length}</span>
+				</div>
+			) : null}
 
 			<ScrollArea className="min-h-0 flex-1 px-2">
 				<div className="flex flex-col gap-0.5 pb-2">
@@ -91,15 +104,17 @@ export function BotList({ bots, currentBotId, busyBotIds, onSelect, onNew, onEdi
 								>
 									{(b.name.trim()[0] ?? "?").toUpperCase()}
 								</span>
-								<span className="min-w-0 flex-1 leading-tight">
-									<span className="flex items-center gap-1 truncate font-medium">
-										<span className="truncate">{b.name}</span>
-										{b.isMain ? <PinIcon className="size-3 shrink-0 text-primary" /> : null}
+								{!compact ? (
+									<span className="min-w-0 flex-1 leading-tight">
+										<span className="flex items-center gap-1 truncate font-medium">
+											<span className="truncate">{b.name}</span>
+											{b.isMain ? <PinIcon className="size-3 shrink-0 text-primary" /> : null}
+										</span>
+										<span className="block truncate text-xs text-muted-foreground">
+											{b.isMain ? "主 bot" : b.repos.length ? `绑定 ${b.repos.length} 个仓库` : "未绑定仓库"}
+										</span>
 									</span>
-									<span className="block truncate text-xs text-muted-foreground">
-										{b.isMain ? "主 bot" : b.repos.length ? `绑定 ${b.repos.length} 个仓库` : "未绑定仓库"}
-									</span>
-								</span>
+								) : null}
 								<span className="relative flex size-8 shrink-0 items-center justify-center">
 									<span
 										className={cn(
@@ -130,35 +145,35 @@ export function BotList({ bots, currentBotId, busyBotIds, onSelect, onNew, onEdi
 			</ScrollArea>
 
 			<div className="px-3 pt-1 pb-2">
-				<Button type="button" variant="outline" className="w-full border-dashed text-muted-foreground hover:text-foreground" onClick={onNew}>
+				<Button type="button" variant="outline" className="w-full border-dashed text-muted-foreground hover:text-foreground" title="新建 Bot" onClick={onNew}>
 					<PlusIcon />
-					新建 Bot
+					{!compact ? <span>新建 Bot</span> : <span className="sr-only">新建 Bot</span>}
 				</Button>
 			</div>
 
 			<Separator />
 			<div className="flex flex-col gap-0.5 p-3">
-				<Button type="button" variant="ghost" className="w-full justify-start px-2.5" onClick={onOpenInbox}>
+				<Button type="button" variant="ghost" className="w-full justify-start px-2.5" title="待批收件箱" onClick={onOpenInbox}>
 					<InboxIcon />
-					待批收件箱
+					{!compact ? <span>待批收件箱</span> : <span className="sr-only">待批收件箱</span>}
 					{approvals.length ? (
 						<Badge className="ml-auto h-5 min-w-5 px-1.5 text-[11px]" variant="secondary">
 							{approvals.length}
 						</Badge>
 					) : null}
 				</Button>
-				<Button type="button" variant="ghost" className="w-full justify-start px-2.5" onClick={onOpenNotifications}>
+				<Button type="button" variant="ghost" className="w-full justify-start px-2.5" title="通知" onClick={onOpenNotifications}>
 					<BellIcon />
-					通知
+					{!compact ? <span>通知</span> : <span className="sr-only">通知</span>}
 					{notifUnread ? (
 						<Badge className="ml-auto h-5 min-w-5 px-1.5 text-[11px]" variant="secondary">
 							{notifUnread}
 						</Badge>
 					) : null}
 				</Button>
-				<Button type="button" variant="ghost" className="w-full justify-start px-2.5" onClick={onOpenSettings}>
+				<Button type="button" variant="ghost" className="w-full justify-start px-2.5" title="设置" onClick={onOpenSettings}>
 					<SettingsIcon />
-					设置
+					{!compact ? <span>设置</span> : <span className="sr-only">设置</span>}
 				</Button>
 			</div>
 		</div>

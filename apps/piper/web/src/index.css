@@ -405,3 +405,17 @@ html:not(.dark) ::-webkit-scrollbar-thumb:hover {
 		opacity: 1;
 	}
 }
+
+/* prefers-reduced-motion（R20）：用户系统开启「减弱动态效果」时，
+   全局动画与过渡压到最短——打字点、脉冲点、旋转与滑入都不再动，
+   内容与布局不变。 */
+@media (prefers-reduced-motion: reduce) {
+	*,
+	*::before,
+	*::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
+}

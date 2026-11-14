@@ -273,8 +273,21 @@ export function Inbox({
 			</header>
 
 			<div className="mx-auto w-full max-w-3xl min-h-0 flex-1 overflow-y-auto px-5 py-6">
-				{err ? <p className="mb-4 text-sm text-destructive">{err}</p> : null}
-				{notice ? <p className="mb-4 rounded-lg border px-3 py-2 text-sm text-muted-foreground">{notice}</p> : null}
+								{err || notice ? (
+					<div className="sticky bottom-0 z-10 -mx-5 mt-2 px-5 pb-2">
+						<div
+							role={err ? "alert" : "status"}
+							aria-live="polite"
+							className={cn(
+								"flex items-start gap-2.5 rounded-lg border px-3 py-2 text-sm shadow-md backdrop-blur",
+								err ? "border-destructive/40 bg-destructive/10 text-destructive" : "border-border bg-card text-foreground",
+							)}
+						>
+							{err ? <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" /> : null}
+							<span className="min-w-0">{err || notice}</span>
+						</div>
+					</div>
+				) : null}
 				{boundRepos.length > 0 ? (
 					<div className="mb-5 flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2.5">
 						<span className="text-sm font-medium">即席开单</span>
