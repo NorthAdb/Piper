@@ -59,6 +59,8 @@ const GH_BASE = `http://127.0.0.1:${(ghStub.address() as AddressInfo).port}`;
 // ---- 本地 OpenAI 兼容 stub：stream 走 SSE 分片，非 stream 回整段 JSON ----
 const seenAuth: string[] = [];
 const seenSystems: string[] = [];
+// 每次模型请求里 role=user 的消息数（本轮 user 消息重复进上下文的回归断言用）
+const seenUserCounts: number[] = [];
 const modelStub = createServer((reqHttp, resHttp) => {
 	if (!reqHttp.url?.startsWith("/v1/chat/completions")) {
 		resHttp.statusCode = 404;
@@ -75,6 +77,7 @@ const modelStub = createServer((reqHttp, resHttp) => {
 		} catch {
 			/* 忽略 */
 		}
+		seenUserCounts.push((body.messages ?? []).filter((m) => m.role === "user").length);
 		// 抓下发给模型的 system 内容（bot 自我事实断言用）：pi-ai 按模型 compat 把
 		// 指令消息发成 role=system 或 role=developer，两者都收。string 直取，
 		// parts 数组取各 text 段拼合。
@@ -227,6 +230,24 @@ try {
 		"stub 收到的 Authorization 是保存的 Key（链路真的用了设置里的 Key）",
 		seenAuth.length > 0 && seenAuth.every((a) => a === `Bearer ${FAKE_KEY}`),
 		`请求数=${seenAuth.length}`,
+	);
+	// 本轮 user 消息只进一次上下文：initialState 不含本轮条目，由 prompt() 追加，
+	// 模型不再看到连续两条相同用户消息（此前每轮必现双份，模型会误以为用户重发）。
+	check(
+		"第一轮模型请求恰好收到一条 user 消息（本轮消息不重复进上下文）",
+		seenUserCounts.at(-1) === 1,
+		`实际 ${seenUserCounts.at(-1)}（历史 ${JSON.stringify(seenUserCounts)}）`,
+	);
+
+	// 第二轮：历史应含上一轮的 user+assistant 各一条，本轮 user 一条——
+	// 每轮恰好贡献一条 user 消息，不随轮数翻倍。
+	const ev2 = await chatEvents("再来一句");
+	const errEv2 = ev2.find((e) => e.event === "error");
+	check("第二轮对话正常收尾（无 error 事件）", !errEv2, `err=${JSON.stringify(errEv2?.data ?? null)}`);
+	check(
+		"第二轮模型请求收到两条 user 消息（历史一轮 + 本轮一条，无重复）",
+		seenUserCounts.at(-1) === 2,
+		`实际 ${seenUserCounts.at(-1)}（历史 ${JSON.stringify(seenUserCounts)}）`,
 	);
 	// bot 自我事实（失败可恢复切片）：真正发给模型的 system 里必须带凭据红线与
 	// 扫描取证边界——bot 再也不会在对话里向用户索要令牌，或声称能实时查 PR 状态。
