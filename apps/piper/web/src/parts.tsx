@@ -145,8 +145,11 @@ export const ToolCard: ToolCallMessagePartComponent<ToolArgs> = ({ toolName, arg
 	const approvalActions = useContext(ToolApprovalActionsContext);
 	const actionable = Boolean(toolCallId && approvalActions?.actionableToolCallIds.has(toolCallId));
 	const busy = Boolean(toolCallId && approvalActions?.busyToolCallIds.has(toolCallId));
+	// 待批准的卡默认展开：批准 / 驳回按钮在卡体里，折叠状态下游点不可见
+	// 也不在 DOM（真机实测等 60 秒按钮不出现，用户无从操作）。其余状态
+	// 保持折叠，参数/结果仍是按需展开。
 	return (
-		<Tool className="mb-0 bg-card">
+		<Tool className="mb-0 bg-card" defaultOpen={state === "approval-requested"}>
 			<ToolHeader type={`tool-${toolName}` as `tool-${string}`} state={state} title={toolName} />
 			<ToolContent>
 				{input !== null ? <ToolInput input={input} /> : null}
