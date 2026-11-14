@@ -1055,7 +1055,7 @@ async function awaitToolApproval(
 	if (resolution.decision === "deny") {
 		return {
 			kind: "immediate",
-			result: createErrorToolResult(reason || "Tool execution was denied"),
+			result: createErrorToolResult(resolution.reason || reason || "Tool execution was denied"),
 			isError: true,
 		};
 	}
@@ -1094,7 +1094,7 @@ async function executeResolvedToolCall(
 	if (resolution.decision === "deny") {
 		return {
 			toolCall,
-			result: createErrorToolResult("Tool execution was denied"),
+			result: createErrorToolResult(resolution.reason || "Tool execution was denied"),
 			isError: true,
 		};
 	}

@@ -122,6 +122,12 @@ export interface ToolApprovalWaitContext {
  */
 export interface ToolApprovalResolution {
 	decision: "allow" | "deny";
+	/**
+	 * Host-supplied denial text. On deny it becomes the tool result the model sees, so the
+	 * host can say what happened ("rejected by the user, not executed") instead of the
+	 * generic default. Ignored on allow.
+	 */
+	reason?: string;
 	arguments?: unknown;
 }
 

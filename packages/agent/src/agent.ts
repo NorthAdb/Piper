@@ -502,7 +502,7 @@ export class Agent {
 				(event) => this.processEvents(event),
 				signal,
 				this.streamFunction,
-				{ toolCallId, decision: result.decision, arguments: result.arguments },
+				{ toolCallId, decision: result.decision, reason: result.reason, arguments: result.arguments },
 			);
 		});
 	}
