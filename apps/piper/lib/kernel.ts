@@ -536,9 +536,9 @@ export async function streamChat({
 	// （装配期的顺序与裁剪只走钩子，不在 initialState 上直接动刀——
 	// 第一轮格式转换 convertHistory 仍在此处，窗口在钩子里生效）。
 	// 本轮 user 条目是 handleChat 在读流水前刚落盘的（条目 sessionId
-	// 与本轮相同）：记账上它不算 history（归 turn 级），但仍留在
-	// initialState 里——线上既有形状不变（基座 prompt() 还会再追加
-	// 一份本轮消息），本件只把记账口径分清，不改这件事。
+	// 与本轮相同）：记账上它不算 history（归 turn 级），initialState
+	// 也不含它——基座 prompt(message) 会追加本轮消息，留两份会让模型
+	// 每轮看到连续两条相同用户消息（实测模型据此误判用户重发）。
 	const assembler =
 		botId && sessionId
 			? new ContextAssembler({
@@ -558,9 +558,13 @@ export async function streamChat({
 		: "";
 	const converted = convertHistory(history, cfg);
 	let historyCount = converted.messages.length;
+	let historyMessages = converted.messages;
 	if (assembler) {
 		const lastEntry = converted.entries[converted.entries.length - 1];
-		if (lastEntry && lastEntry.role === "user" && lastEntry.sessionId === sessionId) historyCount -= 1;
+		if (lastEntry && lastEntry.role === "user" && lastEntry.sessionId === sessionId) {
+			historyCount -= 1;
+			historyMessages = historyMessages.slice(0, -1);
+		}
 		assembler.setHistorySource(historyCount, converted.ids);
 	}
 	const composedSystemPrompt = assembler
@@ -570,7 +574,7 @@ export async function streamChat({
 		initialState: {
 			systemPrompt: composedSystemPrompt,
 			model,
-			messages: assembler ? converted.messages : converted.messages.slice(-HISTORY_WINDOW_MESSAGES),
+			messages: assembler ? historyMessages : converted.messages.slice(-HISTORY_WINDOW_MESSAGES),
 			tools: gatedTools,
 			thinkingLevel,
 		},
