@@ -32,3 +32,8 @@ export function grantTool(botId: string, toolName: string): boolean {
 export function clearToolGrants(botId: string): void {
 	grantsByBot.delete(botId);
 }
+
+// 该 bot 当前已记住授权的工具名列表（页签展示与重置确认用）。
+export function listToolGrants(botId: string): string[] {
+	return [...(grantsByBot.get(botId) ?? [])].sort();
+}

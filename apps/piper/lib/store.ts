@@ -29,6 +29,15 @@ export interface Bot {
 	// P2-2：除自身工作区根外，额外允许文件工具访问的根（绝对路径，或相对
 	// DATA_DIR 解析）。缺省 []；旧 bots.json 没有该字段时按 [] 读（listBots 归一）。
 	workspaceAllowedRoots?: string[];
+	// 工具用户配置（P3，工具真管理）：按模型侧工具名逐个覆盖——enabled=false
+	// 停用（不物化、页签如实标注），policy 在 allow↔ask 间互调（deny 是策略
+	// 底线，不可配置也不可翻案）。缺省 {}；旧数据没有该字段时按 {} 读。
+	toolConfig?: Record<string, ToolConfigEntry>;
+}
+
+export interface ToolConfigEntry {
+	enabled?: boolean;
+	policy?: "allow" | "ask";
 }
 
 // 建 bot 入参：来自请求体（wire 输入），字段在 createBot 内逐个收窄，
@@ -43,6 +52,7 @@ export interface BotInput {
 	routines?: unknown;
 	canManageBots?: unknown;
 	workspaceAllowedRoots?: unknown;
+	toolConfig?: unknown;
 }
 
 export interface BotPatch {
@@ -54,6 +64,7 @@ export interface BotPatch {
 	routines?: string[];
 	canManageBots?: boolean;
 	workspaceAllowedRoots?: string[];
+	toolConfig?: Record<string, ToolConfigEntry>;
 }
 
 export interface Routine {
@@ -345,13 +356,31 @@ export function ensureData(): void {
 
 // ---------- bots ----------
 
+// 工具用户配置的形状收窄（wire 输入）：只认 string 键 → { enabled?: boolean,
+// policy?: "allow" | "ask" } 的对象，其余条目整条丢弃。deny 不在词表里
+// （策略底线不可配置），非法值丢弃而不是猜测。
+export function sanitizeToolConfig(input: unknown): Record<string, ToolConfigEntry> {
+	if (!input || typeof input !== "object" || Array.isArray(input)) return {};
+	const out: Record<string, ToolConfigEntry> = {};
+	for (const [name, raw] of Object.entries(input as Record<string, unknown>)) {
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+		const entry: ToolConfigEntry = {};
+		const r = raw as { enabled?: unknown; policy?: unknown };
+		if (typeof r.enabled === "boolean") entry.enabled = r.enabled;
+		if (r.policy === "allow" || r.policy === "ask") entry.policy = r.policy;
+		if (entry.enabled !== undefined || entry.policy !== undefined) out[name] = entry;
+	}
+	return out;
+}
+
 export function listBots(): Bot[] {
 	const { bots } = readJson<{ bots: Bot[] }>(BOTS_FILE, { bots: [] });
 	// 旧数据兼容（P2-2）：workspaceAllowedRoots 缺失或非数组一律归一为 []，
-	// 消费方（WorkspaceGuard 等）不必再各自判空。
+	// 消费方（WorkspaceGuard 等）不必再各自判空。toolConfig（P3）同口径归一。
 	const normalized = bots.map((b) => ({
 		...b,
 		workspaceAllowedRoots: Array.isArray(b.workspaceAllowedRoots) ? b.workspaceAllowedRoots.map(String) : [],
+		toolConfig: sanitizeToolConfig(b.toolConfig),
 	}));
 	// 主 bot 置顶，其余按创建时间
 	return normalized.sort((a, b) => Number(b.isMain) - Number(a.isMain) || String(a.createdAt).localeCompare(String(b.createdAt)));
@@ -379,6 +408,7 @@ export function createBot(input: BotInput): Bot {
 		isMain: false,
 		canManageBots: Boolean(input.canManageBots),
 		workspaceAllowedRoots: Array.isArray(input.workspaceAllowedRoots) ? input.workspaceAllowedRoots.map(String) : [],
+		toolConfig: sanitizeToolConfig(input.toolConfig),
 		createdAt: new Date().toISOString(),
 	};
 	writeJson(BOTS_FILE, { bots: [...bots, bot] });
@@ -400,6 +430,7 @@ export function updateBot(id: string, patch: BotPatch): Bot | null {
 		...(patch.repos !== undefined ? { repos: patch.repos.map(String) } : {}),
 		...(patch.routines !== undefined ? { routines: patch.routines.map(String) } : {}),
 		...(patch.workspaceAllowedRoots !== undefined ? { workspaceAllowedRoots: patch.workspaceAllowedRoots.map(String) } : {}),
+		...(patch.toolConfig !== undefined ? { toolConfig: sanitizeToolConfig(patch.toolConfig) } : {}),
 		// isMain / canManageBots 不允许通过普通编辑摘掉主 bot 的管理权
 		isMain: cur.isMain,
 		canManageBots: cur.isMain ? true : Boolean(patch.canManageBots ?? cur.canManageBots),

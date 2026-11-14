@@ -259,3 +259,18 @@ export function listToolApprovalViews({ closed = false }: { closed?: boolean } =
 		.filter((r) => (closed ? terminal : active).includes(r.status))
 		.map(toToolApprovalView);
 }
+
+// 停泊过期的候选（P3）：pending 且 createdAt 早于阈值（缺省 24 小时）的
+// 记录 id。只挑候选不落状态——终结（cancelled + deny 放行）由调用方
+// 走驳回路径完成（那里有在途写复查与审计）。与 Finding 的
+// sweepExpiredFindings 对称：用户既不批准也不驳回的待批不能永久停泊。
+export function sweepExpiredToolApprovals(olderThanMs = 24 * 60 * 60 * 1000): string[] {
+	const cutoff = Date.now() - olderThanMs;
+	const out: string[] = [];
+	for (const r of readAll()) {
+		if (r.status !== "pending") continue;
+		const created = Date.parse(r.createdAt);
+		if (Number.isFinite(created) && created < cutoff) out.push(r.id);
+	}
+	return out;
+}

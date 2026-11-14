@@ -66,6 +66,16 @@ export function BotList({ bots, currentBotId, busyBotIds, onSelect, onNew, onEdi
 						return (
 							<div
 								key={b.id}
+								role="button"
+								tabIndex={0}
+								aria-pressed={active}
+								aria-label={`切换到 bot ${b.name}`}
+								onKeyDown={(e) => {
+									if (e.key === "Enter" || e.key === " ") {
+										e.preventDefault();
+										onSelect(b.id);
+									}
+								}}
 								className={cn(
 									"group flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm transition-colors duration-150",
 									active ? "bg-sidebar-accent text-sidebar-accent-foreground" : "hover:bg-sidebar-accent/60",

@@ -111,7 +111,7 @@ import { abortLiveRun, botSelfFacts, getLiveAgent, hasLiveRun, modelConfig, regi
 import { isToolWriteInFlight } from "./lib/gateway.ts";
 import type { ChatEvent} from "./lib/kernel.ts";
 import { presetToolGaps, toolRegistryForBot } from "./lib/tool-registry.ts";
-import { findToolApprovalByToolCall, getToolApproval, listToolApprovals, listToolApprovalViews, toToolApprovalView, toolIntentSnapshotOf, updateToolApproval, updateToolApprovalBody } from "./lib/tool-approvals.ts";
+import { findToolApprovalByToolCall, getToolApproval, listToolApprovals, listToolApprovalViews, sweepExpiredToolApprovals, toToolApprovalView, toolIntentSnapshotOf, updateToolApproval, updateToolApprovalBody } from "./lib/tool-approvals.ts";
 import type { ToolApproval } from "./lib/tool-approvals.ts";
 import type { ArtifactMeta, Routine, SessionEntry} from "./lib/store.ts";
 import type { Finding} from "./lib/findings.ts";
@@ -128,7 +128,7 @@ import { formatScheduleText, migrateScheduleFields, parseScheduleTime, profileTi
 import { createJobRuntime} from "./lib/job-runtime.ts";
 import { approveApproval, editApprovalBody, getApproval, listApprovals, listClosedApprovals, recoverInterruptedExecutions, rejectApproval, sweepExpiredFindings} from "./lib/approvals.ts";
 import { appendAudit, listAudit} from "./lib/audit.ts";
-import { grantTool } from "./lib/tool-grants.ts";
+import { clearToolGrants, grantTool, listToolGrants } from "./lib/tool-grants.ts";
 
 const PORT = Number(process.env.PORT || 4310);
 const HOST = process.env.PIPER_HOST || "127.0.0.1";
@@ -1039,7 +1039,40 @@ const botToolsMatch = path.match(/^\/api\/bots\/([\w-]+)\/tools$/);
 if (botToolsMatch && req.method === "GET") {
 const bot = getBot(botToolsMatch[1]);
 if (!bot) return sendJson(res, 404, { error: "bot 不存在"});
-return sendJson(res, 200, { botId: bot.id, tools: toolRegistryForBot(bot), presetGaps: presetToolGaps(bot) });
+return sendJson(res, 200, { botId: bot.id, tools: toolRegistryForBot(bot), presetGaps: presetToolGaps(bot), toolConfig: bot.toolConfig ?? {}, rememberedGrants: listToolGrants(bot.id) });
+}
+// 工具用户配置（P3，工具真管理）：按模型侧工具名逐项覆盖。enabled=false
+// 停用（注册表转 hidden、物化集合排除），policy 只许 allow↔ask（deny 是
+// 策略底线，不可配置）；仅 implemented 项可配，未实现/仅声明项回 400。
+// 与用户配置无关的既有语义（越界、参数形状、未知工具 deny）不受影响。
+const botToolConfigMatch = path.match(/^\/api\/bots\/([\w-]+)\/tools\/config$/);
+if (botToolConfigMatch && req.method === "PUT") {
+const bot = getBot(botToolConfigMatch[1]);
+if (!bot) return sendJson(res, 404, { error: "bot 不存在"});
+const body = await readBody(req);
+const toolName = typeof body.toolName === "string" ? body.toolName : "";
+const item = toolRegistryForBot(bot).find((t) => t.name === toolName);
+if (!item || !item.implemented) return sendJson(res, 400, { error: `未知或未实现的工具：${toolName || "（缺 toolName）"}` });
+const patch: { enabled?: boolean; policy?: "allow" | "ask" } = {};
+if (body.enabled !== undefined) {
+if (typeof body.enabled !== "boolean") return sendJson(res, 400, { error: "enabled 须为布尔" });
+patch.enabled = body.enabled;
+}
+if (body.policy !== undefined) {
+if (body.policy !== "allow" && body.policy !== "ask") return sendJson(res, 400, { error: "policy 只支持 allow / ask（deny 是策略底线，不可配置）" });
+patch.policy = body.policy;
+}
+if (patch.enabled === undefined && patch.policy === undefined) return sendJson(res, 400, { error: "enabled 与 policy 至少给一个" });
+const merged = { ...(bot.toolConfig ?? {}), [toolName]: { ...(bot.toolConfig?.[toolName] ?? {}), ...patch } };
+const updated = updateBot(bot.id, { toolConfig: merged });
+return sendJson(res, 200, { botId: bot.id, toolConfig: updated?.toolConfig ?? {}, tools: toolRegistryForBot(updated ?? bot) });
+}
+// 记住授权（P3）：查看 / 一键重置该 bot 的会话内授权。
+const botGrantsMatch = path.match(/^\/api\/bots\/([\w-]+)\/grants$/);
+if (botGrantsMatch && (req.method === "GET" || req.method === "DELETE")) {
+if (!getBot(botGrantsMatch[1])) return sendJson(res, 404, { error: "bot 不存在"});
+if (req.method === "DELETE") clearToolGrants(botGrantsMatch[1]);
+return sendJson(res, 200, { tools: listToolGrants(botGrantsMatch[1]) });
 }
 // 预置声明补齐（P2-9 试用后修复）：把预置 bot 缺失的种子工具声明
 // 只加不删地补回 bot.tools（旧版本建的预置 bot 不随升级获得新声明，
@@ -1304,6 +1337,19 @@ try {
 sweepExpiredFindings();
 } catch (err) {
 console.error(`[piper] 过期清理失败（下个周期重试）：${(err as { message?: unknown } | null | undefined)?.message ?? err}`);
+}
+// 停泊待批过期（P3）：pending 超过 24 小时的工具待批走驳回路径终结
+// （在途写复查、审计、live run 以 deny 收尾都由它管）；在途写等 409
+// 冲突留给下个周期。
+try {
+for (const id of sweepExpiredToolApprovals()) {
+try {
+rejectToolApprovalById(id);
+} catch {
+/* 在途写不能驳回，下个周期再看 */ }
+}
+} catch (err) {
+console.error(`[piper] 停泊待批过期清理失败（下个周期重试）：${(err as { message?: unknown } | null | undefined)?.message ?? err}`);
 }
 // executing 超时恢复（F1）：运行中进程自身异常残留的 executing 超过阈值同样退回。
 try {

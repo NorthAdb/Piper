@@ -1,16 +1,19 @@
-// 桌面「工具」页签（P2-5）：当前 bot 的工具注册表全文（GET /api/bots/:id/tools）。
-// 回答四件事：这个 bot 现在到底有哪些工具、参数是什么、会不会先问人、
-// 模型能不能真正调用。含未物化的声明项（如 github.read、bots.draft）——
-// 如实标「未提供给模型」，不假装已挂上。数据与服务端注册表同源，界面只呈现。
-import { ChevronDownIcon, WrenchIcon } from "lucide-react";
+// 桌面「工具」页签（P2-5 注册表核对 + P3 工具真管理）。回答并管住四件事：
+// 这个 bot 有哪些工具、参数是什么、会不会先问人、模型能不能真正调用。
+// 管理（P3）：implemented 项可停用/启用、allow↔ask 策略覆写（deny 是
+// 策略底线，页签不出现该选项）；记住授权（allowAlways）列表与一键重置；
+// 预置声明缺口补齐。页签上的每个值与实际裁决同源（tool-registry +
+// PolicyEngine 读同一份 bot.toolConfig），不假装能管页签外的东西。
+import { ChevronDownIcon, KeyRoundIcon, WrenchIcon } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { backfillPresetTools, listBotTools, UnauthorizedError } from "./api";
+import { backfillPresetTools, clearToolGrants, listBotTools, setToolConfig as apiSetToolConfig, UnauthorizedError } from "./api";
+import type { ToolConfigEntry } from "./api";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { ToolRegistryItem } from "./model";
 
-const POLICY_TEXT: Record<ToolRegistryItem["policy"], string> = {
-	allow: "允许",
+const POLICY_TEXT: Record<string, string> = {
+	allow: "自动执行",
 	ask: "须批准",
 	deny: "不可用",
 };
@@ -37,37 +40,90 @@ function paramFields(parameters: unknown): ParamField[] | null {
 	});
 }
 
-function ToolCard({ item }: { item: ToolRegistryItem }) {
+function ToolCard({
+	item,
+	config,
+	busy,
+	onToggleEnabled,
+	onSetPolicy,
+}: {
+	item: ToolRegistryItem;
+	config: ToolConfigEntry | undefined;
+	busy: boolean;
+	onToggleEnabled: (enabled: boolean) => void;
+	onSetPolicy: (policy: "allow" | "ask") => void;
+}) {
 	const [open, setOpen] = useState(false);
 	const fields = paramFields(item.parameters);
+	const disabled = config?.enabled === false;
+	const policy = config?.policy ?? item.policy;
+	// 管理控件只给「默认会提供给模型」的 implemented 项：对从未物化的项
+	// （非主 bot 的工作区工具、仅声明能力）开关没有语义，如实不给。
+	const manageable = item.implemented === true && (item.modelExposure === "offered" || disabled);
 	return (
-		<div className="rounded-lg border bg-card px-4 py-3.5">
+		<div className={cn("rounded-lg border bg-card px-4 py-3.5", disabled && "opacity-80")}>
 			<div className="flex items-center gap-2">
 				<span className="min-w-0 flex-1 truncate text-sm font-medium">{item.label}</span>
-				<span
-					className={cn(
-						"flex shrink-0 items-center gap-1.5 text-xs",
-						item.modelExposure === "offered" ? "text-emerald-400" : "text-muted-foreground",
-					)}
-				>
-					<span className={cn("size-1.5 rounded-full", item.modelExposure === "offered" ? "bg-emerald-400" : "bg-muted-foreground/50")} />
-					{EXPOSURE_TEXT[item.modelExposure]}
-				</span>
+				{manageable ? (
+					<span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+						<span className={cn("size-1.5 rounded-full", disabled ? "bg-zinc-500" : "bg-emerald-400")} />
+						{disabled ? "已停用（未提供给模型）" : EXPOSURE_TEXT[item.modelExposure]}
+					</span>
+				) : (
+					<span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+						<span className={cn("size-1.5 rounded-full", item.modelExposure === "offered" ? "bg-emerald-400" : "bg-muted-foreground/50")} />
+						{EXPOSURE_TEXT[item.modelExposure]}
+					</span>
+				)}
 			</div>
 			<div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1.5 text-xs text-muted-foreground">
 				<span className="font-mono">{item.name}</span>
-				<span>
-					策略：
-					<span className={cn(item.policy === "allow" && "text-emerald-400", item.policy === "ask" && "text-amber-400")}>
-						{POLICY_TEXT[item.policy]}
+				{!manageable ? (
+					<span>
+						策略：
+						<span className={cn(item.policy === "allow" && "text-emerald-400", item.policy === "ask" && "text-amber-400")}>
+							{POLICY_TEXT[item.policy]}
+						</span>
 					</span>
-				</span>
+				) : null}
 				<span>
 					来源：{item.source.kind} · {item.source.id}
 				</span>
 				{!item.implemented ? <span>尚未实现为工具</span> : null}
 			</div>
 			{item.description ? <p className="pt-2 text-[13px] leading-relaxed text-muted-foreground">{item.description}</p> : null}
+			{manageable ? (
+				<div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-2.5">
+					<label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+						<input
+							type="checkbox"
+							checked={!disabled}
+							disabled={busy}
+							onChange={(e) => onToggleEnabled(e.target.checked)}
+							className="accent-primary"
+						/>
+						启用
+					</label>
+					<div className="flex items-center gap-1 rounded-md border p-0.5" role="group" aria-label={`${item.label} 的执行策略`}>
+						{(["allow", "ask"] as const).map((p) => (
+							<button
+								key={p}
+								type="button"
+								disabled={busy}
+								aria-pressed={policy === p}
+								onClick={() => onSetPolicy(p)}
+								className={cn(
+									"rounded px-2 py-0.5 text-xs transition-colors duration-150",
+									policy === p ? "bg-primary/15 text-primary" : "text-muted-foreground hover:text-foreground",
+								)}
+							>
+								{POLICY_TEXT[p]}
+							</button>
+						))}
+					</div>
+					<span className="text-[11px] text-muted-foreground">策略改动即时生效，deny 底线（越界、参数不对）不受影响</span>
+				</div>
+			) : null}
 			<button
 				type="button"
 				className="flex items-center gap-1 pt-2.5 text-xs text-muted-foreground transition-colors duration-150 hover:text-foreground"
@@ -113,19 +169,26 @@ export function ToolsPanel({
 }) {
 	const [items, setItems] = useState<ToolRegistryItem[]>([]);
 	const [presetGaps, setPresetGaps] = useState<string[]>([]);
+	const [toolConfig, setToolConfig] = useState<Record<string, ToolConfigEntry>>({});
+	const [rememberedGrants, setRememberedGrants] = useState<string[]>([]);
 	const [backfilling, setBackfilling] = useState(false);
+	const [busyTool, setBusyTool] = useState<string | null>(null);
 	const [err, setErr] = useState("");
 
 	const load = useCallback(() => {
 		if (!botId) {
 			setItems([]);
 			setPresetGaps([]);
+			setToolConfig({});
+			setRememberedGrants([]);
 			return;
 		}
 		listBotTools(botId)
-			.then(({ tools, presetGaps: gaps }) => {
+			.then(({ tools, presetGaps: gaps, toolConfig: cfg, rememberedGrants: grants }) => {
 				setItems(tools);
 				setPresetGaps(gaps);
+				setToolConfig(cfg);
+				setRememberedGrants(grants);
 			})
 			.catch((e: unknown) => {
 				if (e instanceof UnauthorizedError) onUnauthorized();
@@ -151,6 +214,34 @@ export function ToolsPanel({
 			.finally(() => setBackfilling(false));
 	};
 
+	// 工具配置改动（P3）：立即 PUT，成功后以服务端回的注册表与配置为准
+	// 重绘；失败把错误放进本卡的操作行，不整页报错。
+	const updateConfig = (toolName: string, patch: { enabled?: boolean; policy?: "allow" | "ask" }) => {
+		if (!botId || busyTool) return;
+		setBusyTool(toolName);
+		setErr("");
+		apiSetToolConfig(botId, toolName, patch)
+			.then(({ toolConfig: cfg, tools }) => {
+				setToolConfig(cfg);
+				setItems(tools);
+			})
+			.catch((e: unknown) => {
+				if (e instanceof UnauthorizedError) onUnauthorized();
+				else setErr(e instanceof Error ? e.message : String(e));
+			})
+			.finally(() => setBusyTool(null));
+	};
+
+	const onResetGrants = () => {
+		if (!botId) return;
+		clearToolGrants(botId)
+			.then(({ tools }) => setRememberedGrants(tools))
+			.catch((e: unknown) => {
+				if (e instanceof UnauthorizedError) onUnauthorized();
+				else setErr(e instanceof Error ? e.message : String(e));
+			});
+	};
+
 	useEffect(() => {
 		setErr("");
 		load();
@@ -161,6 +252,9 @@ export function ToolsPanel({
 		return (
 			<div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm">
 				<span>{err}</span>
+				<Button type="button" size="sm" variant="ghost" className="ml-2" onClick={load}>
+					重试
+				</Button>
 			</div>
 		);
 	}
@@ -188,8 +282,30 @@ export function ToolsPanel({
 					</Button>
 				</div>
 			) : null}
+			{rememberedGrants.length > 0 ? (
+				<div className="rounded-lg border border-border bg-muted/40 px-4 py-3">
+					<p className="flex items-center gap-2 text-sm font-medium">
+						<KeyRoundIcon className="size-4 text-muted-foreground" />
+						已记住授权（本会话内不再询问）
+					</p>
+					<p className="pt-1 text-[13px] leading-relaxed text-muted-foreground">
+						<span className="font-mono">{rememberedGrants.join(", ")}</span>
+						。重启 Piper 或重置后恢复逐次询问；策略底线（越界、参数不对）不受授权影响。
+					</p>
+					<Button type="button" size="sm" variant="ghost" className="mt-2" onClick={onResetGrants}>
+						重置授权
+					</Button>
+				</div>
+			) : null}
 			{items.map((item) => (
-				<ToolCard key={item.name} item={item} />
+				<ToolCard
+					key={item.name}
+					item={item}
+					config={toolConfig[item.name]}
+					busy={busyTool === item.name}
+					onToggleEnabled={(enabled) => updateConfig(item.name, { enabled })}
+					onSetPolicy={(policy) => updateConfig(item.name, { policy })}
+				/>
 			))}
 		</div>
 	);

@@ -29,7 +29,10 @@ import {
 export const WEB_FETCH_TOOL_NAME = "web_fetch";
 export const WEB_SEARCH_TOOL_NAME = "web_search";
 
-// 注册表项形状（切片锁定，不得改字段名/取值词表）。
+// 注册表项形状（切片锁定，不得改字段名/取值词表）。P3 增补可选
+// userConfig：该工具的用户配置回声（enabled 停用、policy 覆写），
+// 只出现在 implemented 项上——policy 与 modelExposure 已经按它计算，
+// 页签显示与实际裁决同源。
 export interface ToolRegistryItem {
 	name: string;
 	label: string;
@@ -40,6 +43,7 @@ export interface ToolRegistryItem {
 	modelExposure: "offered" | "deferred" | "hidden";
 	policy: "allow" | "ask" | "deny";
 	implemented: boolean; // false = 仅有 Bot.tools 声明或产品能力，还没有 AgentTool.execute
+	userConfig?: { enabled?: boolean; policy?: "allow" | "ask" };
 }
 
 const BUILTIN_SOURCE: ToolRegistryItem["source"] = { kind: "builtin", id: "piper-core" };
@@ -168,9 +172,25 @@ const WORKSPACE_POLICY: Record<string, ToolRegistryItem["policy"]> = {
 	[WORKSPACE_EDIT_TOOL_NAME]: "ask",
 };
 
+// 用户配置（P3，工具真管理）应用到 implemented 项：enabled=false → 停用
+// （modelExposure 转 hidden，物化集合随之排除），policy 覆写 allow↔ask
+// （deny 是默认底线，出现即不覆盖）。仅声明项不受配置影响。
+function applyUserConfig(item: ToolRegistryItem, bot: Bot): ToolRegistryItem {
+	const cfg = bot.toolConfig?.[item.name];
+	if (!item.implemented || !cfg) return item;
+	const enabled = cfg.enabled !== false;
+	return {
+		...item,
+		userConfig: cfg,
+		policy: cfg.policy ?? item.policy,
+		modelExposure: enabled ? item.modelExposure : "hidden",
+	};
+}
+
 // 某 bot 的注册表全文：顺序固定（网页 → 工作区 → 已物化的声明工具 →
-// 仅声明能力），页签与接口共用这一份。policy 与 PolicyEngine 的默认
-// 规则一致（同一工具在同一 bot 上的展示值不得与裁决值打架）。
+// 仅声明能力），页签与接口共用这一份。policy 与 PolicyEngine 的裁决
+// 同源（同一工具在同一 bot 上的展示值不得与裁决值打架）：默认规则与
+// 用户覆写都在这里算，PolicyEngine 读同一份 bot.toolConfig。
 export function toolRegistryForBot(bot: Bot): ToolRegistryItem[] {
 	const items: ToolRegistryItem[] = [];
 	const declared = bot.tools ?? [];
@@ -181,7 +201,7 @@ export function toolRegistryForBot(bot: Bot): ToolRegistryItem[] {
 	const searchTool = buildWebSearchTool(webSearchConfig() ?? { endpoint: "", apiKey: "" });
 	const fetchOffered = webFetchInScope(bot);
 	const searchOffered = fetchOffered && webSearchConfig() !== null;
-	items.push({
+	items.push(applyUserConfig({
 		name: fetchTool.name,
 		label: fetchTool.label,
 		description: fetchTool.description,
@@ -191,8 +211,8 @@ export function toolRegistryForBot(bot: Bot): ToolRegistryItem[] {
 		modelExposure: fetchOffered ? "offered" : "deferred",
 		policy: "allow",
 		implemented: true,
-	});
-	items.push({
+	}, bot));
+	items.push(applyUserConfig({
 		name: searchTool.name,
 		label: searchTool.label,
 		description: searchTool.description,
@@ -202,7 +222,7 @@ export function toolRegistryForBot(bot: Bot): ToolRegistryItem[] {
 		modelExposure: searchOffered ? "offered" : "deferred",
 		policy: "allow",
 		implemented: true,
-	});
+	}, bot));
 
 	// 工作区文件工具：只对主 bot 开放（isMain）——文件工具是主 bot 统筹
 	// 干活的手段；其他 bot（含仓库管家）默认不开放，登记为 hidden /
@@ -210,7 +230,7 @@ export function toolRegistryForBot(bot: Bot): ToolRegistryItem[] {
 	// 清单一致。参数取自实现构建器，保证与物化时同一份。
 	for (const tool of workspaceToolsForBot(bot.id)) {
 		const open = bot.isMain === true;
-		items.push({
+		items.push(applyUserConfig({
 			name: tool.name,
 			label: tool.label,
 			description: tool.description,
@@ -220,14 +240,14 @@ export function toolRegistryForBot(bot: Bot): ToolRegistryItem[] {
 			modelExposure: open ? "offered" : "hidden",
 			policy: open ? (WORKSPACE_POLICY[tool.name] ?? "deny") : "deny",
 			implemented: open,
-		});
+		}, bot));
 	}
 
 	// github_comment：声明里有才登记；已物化（P2-3），offered / ask。
 	if (declared.includes(GITHUB_COMMENT_TOOL_NAME)) {
 		const tool = githubCommentToolsForBot(bot, "")[0];
 		if (tool) {
-			items.push({
+			items.push(applyUserConfig({
 				name: tool.name,
 				label: tool.label,
 				description: tool.description,
@@ -237,7 +257,7 @@ export function toolRegistryForBot(bot: Bot): ToolRegistryItem[] {
 				modelExposure: "offered",
 				policy: "ask",
 				implemented: true,
-			});
+			}, bot));
 		}
 	}
 

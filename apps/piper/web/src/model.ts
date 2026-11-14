@@ -240,6 +240,7 @@ export type ToolRegistryItem = {
 	modelExposure: "offered" | "deferred" | "hidden";
 	policy: "allow" | "ask" | "deny";
 	implemented: boolean;
+	userConfig?: { enabled?: boolean; policy?: "allow" | "ask" };
 };
 
 // 批准执行的网关结果（POST /api/approvals/:id/approve 的 execution 字段，P1-6）

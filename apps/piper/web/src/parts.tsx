@@ -256,12 +256,25 @@ export const ReasoningCard: DataMessagePartComponent<ReasoningPartData> = ({ dat
 
 export type SystemPartData = { kind: string; text: string };
 
+// 系统 kind 的中文签（与 TraceView 的 SUBKIND_LABEL 同一批数据）：
+// 未知 kind 原样显示，不发明接口没有的种类。
+const SYSTEM_KIND_LABEL: Record<string, string> = {
+	draft: "草案",
+	"bot-created": "创建 Bot",
+	error: "错误",
+	routine: "例程播报",
+	run_aborted: "已中止",
+	context_overflow: "上下文",
+	budget_trip: "预算",
+	notice: "提示",
+};
+
 export const SystemCard: DataMessagePartComponent<SystemPartData> = ({ data }) => (
 	<div className="flex items-start gap-2.5 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-sm">
 		<InfoIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
 		<div className="min-w-0">
 			<Badge variant="outline" className="mr-2 align-middle text-[11px]">
-				{data.kind}
+				{SYSTEM_KIND_LABEL[data.kind] ?? data.kind}
 			</Badge>
 			<span className="align-middle text-foreground/90">{data.text}</span>
 		</div>

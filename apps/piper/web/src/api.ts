@@ -76,9 +76,26 @@ export async function listMessages(botId: string): Promise<HistoryEntry[]> {
 }
 
 // 工具注册表（P2-5）：该 bot 的工具清单全文，供桌面「工具」页签核对；
-// presetGaps 是预置 bot 缺失的种子工具声明（P2-9 试用后修复）。
-export async function listBotTools(botId: string): Promise<{ tools: ToolRegistryItem[]; presetGaps: string[] }> {
-	return api<{ tools: ToolRegistryItem[]; presetGaps: string[] }>(`/api/bots/${botId}/tools`);
+// presetGaps 是预置 bot 缺失的种子工具声明（P2-9 试用后修复）；
+// toolConfig 与 rememberedGrants 供工具管理（P3）呈现与操作。
+export type ToolConfigEntry = { enabled?: boolean; policy?: "allow" | "ask" };
+
+export async function listBotTools(botId: string): Promise<{ tools: ToolRegistryItem[]; presetGaps: string[]; toolConfig: Record<string, ToolConfigEntry>; rememberedGrants: string[] }> {
+	return api(`/api/bots/${botId}/tools`);
+}
+
+// 工具用户配置（P3，工具真管理）：enabled 停用/启用，policy 在 allow↔ask
+// 间覆写（deny 是策略底线不可配置）。服务端回更新后的注册表全文。
+export async function setToolConfig(botId: string, toolName: string, patch: { enabled?: boolean; policy?: "allow" | "ask" }): Promise<{ toolConfig: Record<string, ToolConfigEntry>; tools: ToolRegistryItem[] }> {
+	return api(`/api/bots/${botId}/tools/config`, { method: "PUT", body: JSON.stringify({ toolName, ...patch }) });
+}
+
+export function listToolGrants(botId: string): Promise<{ tools: string[] }> {
+	return api(`/api/bots/${botId}/grants`);
+}
+
+export function clearToolGrants(botId: string): Promise<{ tools: string[] }> {
+	return api(`/api/bots/${botId}/grants`, { method: "DELETE", body: "{}" });
 }
 
 // 预置声明补齐（P2-9 试用后修复）：只加不删地把缺失的种子声明补回

@@ -19,6 +19,17 @@ const WORKSPACE_WRITE_TOOLS = new Set(["workspace_write", "workspace_edit"]);
 
 export class PolicyEngine {
 	static decide(request: PolicyRequest): PolicyDecision {
+		const base = PolicyEngine.decideBase(request);
+		// 用户工具配置（P3，工具真管理）：allow↔ask 可互调，deny 是底线
+		// 不可翻案——参数形状/越界/未知工具的 deny 不受任何配置影响。
+		if (base === "deny") return "deny";
+		const override = getBot(request.botId)?.toolConfig?.[request.toolName]?.policy;
+		if (override === "allow" && base === "ask") return "allow";
+		if (override === "ask" && base === "allow") return "ask";
+		return base;
+	}
+
+	private static decideBase(request: PolicyRequest): PolicyDecision {
 		const { botId, toolName } = request;
 		const args = request.args ?? {};
 		if (WORKSPACE_READ_TOOLS.has(toolName) || WORKSPACE_WRITE_TOOLS.has(toolName)) {

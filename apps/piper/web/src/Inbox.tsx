@@ -109,7 +109,7 @@ export function Inbox({
 	const [adHocPr, setAdHocPr] = useState("");
 	const [adHocBusy, setAdHocBusy] = useState(false);
 	const [localFocusId, setLocalFocusId] = useState<string | null>(null);
-	const [busyId, setBusyId] = useState<string | null>(null);
+	const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
 	const [err, setErr] = useState("");
 	const [notice, setNotice] = useState("");
 	const cardRefs = useRef(new Map<string, HTMLDivElement | null>());
@@ -130,6 +130,14 @@ export function Inbox({
 		load();
 	}, [load]);
 
+	// 轻量轮询（R30）：有待批项时每 15 秒刷新——批准/驳回的执行结果
+	// 与状态变化不用切走再切回来。无待批项不轮询。
+	useEffect(() => {
+		if (!items?.length) return;
+		const t = setInterval(load, 15000);
+		return () => clearInterval(t);
+	}, [items?.length, load]);
+
 	// 定位高亮：通知直达（focusId）与即席开单结果（localFocusId）共用——命中待批项
 	// 直接滚动高亮；命中已关闭项先展开历史区再定位。
 	const focusTarget = focusId ?? localFocusId;
@@ -148,7 +156,7 @@ export function Inbox({
 	}, [focusTarget, items, closed]);
 
 	const act = async (a: InboxItem, action: "approve" | "reject") => {
-		setBusyId(a.id);
+		setBusyIds((prev) => new Set(prev).add(a.id));
 		setErr("");
 		setNotice("");
 		try {
@@ -188,12 +196,12 @@ export function Inbox({
 			if (e instanceof UnauthorizedError) onUnauthorized();
 			else setErr(e instanceof Error ? e.message : String(e));
 		} finally {
-			setBusyId(null);
+			setBusyIds((prev) => { const next = new Set(prev); next.delete(a.id); return next; });
 		}
 	};
 
 	const saveEdit = async (a: InboxItem) => {
-		setBusyId(a.id);
+		setBusyIds((prev) => new Set(prev).add(a.id));
 		setErr("");
 		setNotice("");
 		try {
@@ -216,7 +224,7 @@ export function Inbox({
 			if (e instanceof UnauthorizedError) onUnauthorized();
 			else setErr(e instanceof Error ? e.message : String(e));
 		} finally {
-			setBusyId(null);
+			setBusyIds((prev) => { const next = new Set(prev); next.delete(a.id); return next; });
 		}
 	};
 
@@ -310,7 +318,7 @@ export function Inbox({
 											botName={botName(a.botId)}
 											highlighted={highlightId === a.id}
 											cardRef={cardRef(a.id)}
-											busy={busyId === a.id}
+											busy={busyIds.has(a.id)}
 											editing={editId === a.id}
 											editText={editText}
 											confirmingReject={confirmRejectId === a.id}
@@ -428,7 +436,7 @@ export function Inbox({
 															size="sm"
 															variant="ghost"
 															className="ml-auto h-6 px-2 text-xs"
-															disabled={busyId === a.id || a.status === "executing"}
+															disabled={busyIds.has(a.id) || a.status === "executing"}
 															onClick={() => {
 																setEditId(a.id);
 																setEditText(a.writeIntent.body);
@@ -451,10 +459,10 @@ export function Inbox({
 															<p className="text-xs text-muted-foreground">批准时按这份正文冻结，网关只发批准的那一版。</p>
 														)}
 														<div className="flex gap-2">
-															<Button type="button" size="sm" disabled={busyId === a.id || !editText.trim()} onClick={() => void saveEdit(a)}>
+															<Button type="button" size="sm" disabled={busyIds.has(a.id) || !editText.trim()} onClick={() => void saveEdit(a)}>
 																保存正文
 															</Button>
-															<Button type="button" size="sm" variant="outline" disabled={busyId === a.id} onClick={() => setEditId(null)}>
+															<Button type="button" size="sm" variant="outline" disabled={busyIds.has(a.id)} onClick={() => setEditId(null)}>
 																取消
 															</Button>
 														</div>
@@ -485,22 +493,22 @@ export function Inbox({
 														</span>
 													</p>
 													<div className="flex gap-2">
-														<Button type="button" size="sm" variant="destructive" disabled={busyId === a.id} onClick={() => void act(a, "reject")}>
+														<Button type="button" size="sm" variant="destructive" disabled={busyIds.has(a.id)} onClick={() => void act(a, "reject")}>
 															<XIcon />
 															确认驳回
 														</Button>
-														<Button type="button" size="sm" variant="outline" disabled={busyId === a.id} onClick={() => setConfirmRejectId(null)}>
+														<Button type="button" size="sm" variant="outline" disabled={busyIds.has(a.id)} onClick={() => setConfirmRejectId(null)}>
 															取消
 														</Button>
 													</div>
 												</div>
 											) : (
 												<div className="flex gap-2">
-													<Button type="button" size="sm" disabled={busyId === a.id || a.status === "executing"} onClick={() => void act(a, "approve")}>
+													<Button type="button" size="sm" disabled={busyIds.has(a.id) || a.status === "executing"} onClick={() => void act(a, "approve")}>
 														{a.status === "approved" ? <RotateCcwIcon /> : <CheckIcon />}
 														{a.status === "approved" ? "再次执行" : "批准并执行"}
 													</Button>
-													<Button type="button" size="sm" variant="outline" disabled={busyId === a.id || a.status === "executing"} onClick={() => setConfirmRejectId(a.id)}>
+													<Button type="button" size="sm" variant="outline" disabled={busyIds.has(a.id) || a.status === "executing"} onClick={() => setConfirmRejectId(a.id)}>
 														<XIcon />
 														驳回
 													</Button>
