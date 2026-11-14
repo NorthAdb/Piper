@@ -81,6 +81,9 @@
 // system {kind, text} 系统提示（如草案已生成、兜底说明）
 // draft {draft} Bot 草案卡：{name, systemPrompt, tools, repos, memoryScope, source}
 // error {code, message} code=MODEL_NOT_CONFIGURED 时 message 明确写「未配置模型」
+// system {kind, text} 内核系统提示（context_overflow 超窗预告、budget_trip 熔断），
+//   透传并落盘（P3）
+// aborted {} 本轮被用户中止（含草案抽取路径的中止；P2-9 起有，此前漏记）
 // done {botId} 本轮结束
 import { createServer} from "node:http";
 import type { IncomingMessage, ServerResponse} from "node:http";
@@ -268,6 +271,14 @@ thinkingLevels: await thinkingLevelsFor(provider, cfg.modelId),
 function sse(res: ServerResponse): (event: string, data: unknown) => boolean {
 res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive"});
 return (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+// SSE 开启后的错误出口（R4）：异常必须走事件流——写 JSON 会被前端
+// 解析器静默丢弃，用户面对一个没有错误卡的空回合。发 error + done 收尾。
+function emitSseError(res: ServerResponse, payload: { code: string; message: string }): void {
+res.write(`event: error\ndata: ${JSON.stringify(payload)}\n\n`);
+res.write(`event: done\ndata: ${JSON.stringify({ botId: "" })}\n\n`);
+res.end();
 }
 
 async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -554,8 +565,12 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
 		if (streamError) {
 			// 错误文本进会话 JSONL 与 SSE 前统一脱敏+截断（R7）：内核已在源头处理厂商错误，
 			// 这里是其余错误路径的兜底出口。
-			const e = streamError as { message?: unknown; code?: string } | null;
+			const e = streamError as { message?: unknown; code?: string; partialText?: unknown } | null;
 			const safeMessage = redact(String(e?.message ?? streamError)).slice(0, 300);
+			// 模型错误带半截文本（R2，与中止同口径）：先落 interrupted 助手条目，
+			// 直播看到的文本刷新后不消失，再落错误条目。
+			const partial = typeof e?.partialText === "string" ? e.partialText : "";
+			if (partial.trim()) appendSession(bot.id, { role: "assistant", text: partial, interrupted: true, sessionId });
 			appendSession(bot.id, { role: "system", kind: "error", text: safeMessage, code: e?.code ?? "ERROR", sessionId });
 			emitLive("error", { code: e?.code ?? "ERROR", message: safeMessage });
 		} else {
@@ -639,6 +654,11 @@ function continuationPersister(botId: string, sessionId: string) {
 	const argsByCall = new Map<string, unknown>();
 	return {
 		onEvent(e: ChatEvent): void {
+			// 内核系统提示（预算熔断等）：恢复续跑路径同样落盘
+			if (e.type === "system") {
+				appendSession(botId, { role: "system", kind: e.kind, text: e.text, sessionId });
+				return;
+			}
 			if (e.type !== "tool") return;
 			if (e.phase === "call" || e.phase === "pending") {
 				if (e.detail != null) argsByCall.set(e.toolCallId, e.detail);
@@ -684,6 +704,10 @@ function continuationPersister(botId: string, sessionId: string) {
 				appendSession(botId, { role: "system", kind: "run_aborted", text: "本轮已由用户中止", sessionId });
 				return;
 			}
+			// 模型错误带半截文本（R2，与中止同口径）：先落 interrupted 助手
+			// 条目，直播看到的文本刷新后不消失，再落错误条目。
+			const partial = typeof e?.partialText === "string" ? e.partialText : "";
+			if (partial.trim()) appendSession(botId, { role: "assistant", text: partial, interrupted: true, sessionId });
 			appendSession(botId, {
 				role: "system",
 				kind: "error",
@@ -1313,6 +1337,12 @@ res.writeHead(200, { "Content-Type": types[extname(file)] || "application/octet-
 return res.end(readFileSync(file));
 } catch (err) {
 const e = err as { status?: number; message?: unknown } | null | undefined;
+// SSE 已开启后（仅 /api/chat）异常必须走事件流：写 JSON 会被前端
+// 解析器静默丢弃，用户面对一个没有错误卡的空回合（R4）。
+if (res.headersSent && !res.writableEnded && (req.url ?? "").startsWith("/api/chat")) {
+emitSseError(res, { code: "ERROR", message: redact(String(e?.message ?? err)).slice(0, 300) });
+return;
+}
 return sendJson(res, e?.status || 500, { error: redact(String(e?.message?? err))});
 }
 });

@@ -29,7 +29,7 @@ import { isThinkingLevel, readModelSettingsFile } from "./settings.ts";
 import type { ThinkingLevel } from "./settings.ts";
 import { getCatalogModel, resolveModelProviderId } from "./model-providers.ts";
 import { redact } from "./redact.ts";
-import { APP_DIR, appendSession, getBot, readSession } from "./store.ts";
+import { APP_DIR, appendSession, getBot, readAboutMe, readSession } from "./store.ts";
 import type { Bot, SessionEntry } from "./store.ts";
 import { PolicyEngine } from "./policy.ts";
 import { hasToolGrant } from "./tool-grants.ts";
@@ -424,8 +424,12 @@ export function hasLiveRun(botId: string): boolean {
 // 计数经两路喂入：finishTurn 按轮累计步数/token；外部工具的
 // execute 闸（withBudgetGate）计外部调用。恢复续跑是新的一段、
 // 重新计数（人工批准本身就是一道闸，见 lib/budget.ts 文件头）。
-function createRunBudget(botId: string, sessionId: string): BudgetTracker {
+// notify（P3 打磨）：熔断当刻的实时提示出口——传了就由调用方经
+// onEvent 走 SSE system 事件（宿主侧统一落盘），本函数不再自己
+// appendSession，避免同一提示落两份；不传（无产品路径）保持旧口径。
+function createRunBudget(botId: string, sessionId: string, notify?: (text: string) => void): BudgetTracker {
 	return new BudgetTracker(readBudgetPolicy(), (snap) => {
+		const text = `本轮已达预算上限（${BUDGET_LIMIT_LABELS[snap.tripped ?? "steps"]}：步数 ${snap.steps}/${snap.policy.maxSteps}，token ${snap.tokens}/${snap.policy.maxTokens}，外部调用 ${snap.externalCalls}/${snap.policy.maxExternalCalls}），已停止继续执行；已产生的内容保留。`;
 		appendAudit({
 			botId,
 			result: "budget_exceeded",
@@ -433,11 +437,15 @@ function createRunBudget(botId: string, sessionId: string): BudgetTracker {
 			sessionId,
 			budget: { limit: snap.tripped, steps: snap.steps, tokens: snap.tokens, externalCalls: snap.externalCalls, policy: snap.policy },
 		});
+		if (notify) {
+			notify(text);
+			return;
+		}
 		appendSession(botId, {
 			role: "system",
 			kind: "budget_trip",
 			sessionId,
-			text: `本轮已达预算上限（${BUDGET_LIMIT_LABELS[snap.tripped ?? "steps"]}：步数 ${snap.steps}/${snap.policy.maxSteps}，token ${snap.tokens}/${snap.policy.maxTokens}，外部调用 ${snap.externalCalls}/${snap.policy.maxExternalCalls}），已停止继续执行；已产生的内容保留。`,
+			text,
 			budget: snap,
 		});
 	});
@@ -640,7 +648,7 @@ export async function streamChat({
 	const orderedTools = assembler ? assembler.orderTools(tools) : tools;
 	// 预算（P2-8）：产品路径建计数器，外部工具经 withBudgetGate
 	// 计数/拦截；非产品路径（无 botId/sessionId）不设预算。
-	const budget = botId && sessionId ? createRunBudget(botId, sessionId) : null;
+	const budget = botId && sessionId ? createRunBudget(botId, sessionId, (text) => onEvent({ type: "system", kind: "budget_trip", text })) : null;
 	const gatedTools = budget ? withBudgetGate(orderedTools, budget) : orderedTools;
 	const toolNote = orderedTools.length
 		? `\n\n你可以使用这些工具：${orderedTools.map((t) => t.name).join("、")}。其中写操作工具会先经用户批准才会真正执行；工具被拒绝或失败时，把原因如实告诉用户，不要编造结果。`
@@ -706,7 +714,12 @@ export async function streamChat({
 	} catch (err) {
 		throw (
 			consumeUserAbort(sessionId, state) ??
-			Object.assign(new Error(modelErrorMessage((err as { message?: unknown } | null | undefined)?.message ?? err)), { code: "MODEL_ERROR" })
+			// 模型错误带上已流出的半截文本（R2）：宿主落 interrupted 条目，
+			// 直播看到的文本在刷新后不凭空消失——与用户中止同口径。
+			Object.assign(new Error(modelErrorMessage((err as { message?: unknown } | null | undefined)?.message ?? err)), {
+				code: "MODEL_ERROR",
+				partialText: state.liveText || state.finalText,
+			})
 		);
 	} finally {
 		unsubscribe();
@@ -734,7 +747,10 @@ export async function streamChat({
 		if (botId && sessionId) clearLiveRun(botId, sessionId);
 	}
 	if (agent.state?.errorMessage) {
-		throw consumeUserAbort(sessionId, state) ?? Object.assign(new Error(modelErrorMessage(agent.state.errorMessage)), { code: "MODEL_ERROR" });
+		throw (
+			consumeUserAbort(sessionId, state) ??
+			Object.assign(new Error(modelErrorMessage(agent.state.errorMessage)), { code: "MODEL_ERROR", partialText: state.liveText || state.finalText })
+		);
 	}
 	if (sessionId) userAbortedSessions.delete(sessionId);
 	return { text: state.finalText };
@@ -754,12 +770,15 @@ export async function resumeToolApproval({
 	toolCallId,
 	decision,
 	onEvent,
+	runsMorningScan,
 }: {
 	botId: string;
 	sessionId: string;
 	toolCallId: string;
 	decision: "allow" | "deny";
 	onEvent: (event: ChatEvent) => void;
+	// 该 bot 是否挂晨间扫描（宿主传入，系统段的自我事实用；缺省 false）
+	runsMorningScan?: boolean;
 }): Promise<{ text: string }> {
 	const bot = getBot(botId);
 	if (!bot) throw Object.assign(new Error(`bot 不存在: ${botId}`), { code: "BOT_NOT_FOUND" });
@@ -840,13 +859,20 @@ export async function resumeToolApproval({
 		{ role: "user", content: [{ type: "text", text: String(userEntry.text ?? "") }], timestamp: Date.now() },
 		assistantMessage,
 	];
+	// 系统段与主链路同形（R10）：重启续跑的模型不能丢自我事实、凭据
+	// 红线、about_me 与工具说明——只给 bot.systemPrompt 的话，续跑段
+	// 的行为口径与正常路径不一致。
+	const toolNote = tools.length
+		? `\n\n你可以使用这些工具：${tools.map((t) => t.name).join("、")}。其中写操作工具会先经用户批准才会真正执行；工具被拒绝或失败时，把原因如实告诉用户，不要编造结果。`
+		: "";
+	const composedSystemPrompt = `${bot.systemPrompt}\n\n${botSelfFacts(bot, { runsMorningScan: runsMorningScan ?? false })}\n\n\n${readAboutMe()}${toolNote}`;
 	// 预算（P2-8）：续跑是新的一段 run，计数器重新起算（人工批准
 	// 本身就是一道闸）；外部工具同样经 execute 闸计数/拦截。
-	const budget = createRunBudget(botId, sessionId);
+	const budget = createRunBudget(botId, sessionId, (text) => onEvent({ type: "system", kind: "budget_trip", text }));
 	const gatedTools = withBudgetGate(tools, budget);
 	const agent = new agentCore.Agent({
 		initialState: {
-			systemPrompt: bot.systemPrompt,
+			systemPrompt: composedSystemPrompt,
 			model,
 			messages,
 			tools: gatedTools,
@@ -868,7 +894,10 @@ export async function resumeToolApproval({
 	} catch (err) {
 		throw (
 			consumeUserAbort(sessionId, state) ??
-			Object.assign(new Error(modelErrorMessage((err as { message?: unknown } | null | undefined)?.message ?? err)), { code: "MODEL_ERROR" })
+			Object.assign(new Error(modelErrorMessage((err as { message?: unknown } | null | undefined)?.message ?? err)), {
+				code: "MODEL_ERROR",
+				partialText: state.liveText || state.finalText,
+			})
 		);
 	} finally {
 		unsubscribe();
@@ -876,7 +905,10 @@ export async function resumeToolApproval({
 		clearLiveRun(botId, sessionId);
 	}
 	if (agent.state?.errorMessage) {
-		throw consumeUserAbort(sessionId, state) ?? Object.assign(new Error(modelErrorMessage(agent.state.errorMessage)), { code: "MODEL_ERROR" });
+		throw (
+			consumeUserAbort(sessionId, state) ??
+			Object.assign(new Error(modelErrorMessage(agent.state.errorMessage)), { code: "MODEL_ERROR", partialText: state.liveText || state.finalText })
+		);
 	}
 	userAbortedSessions.delete(sessionId);
 	return { text: state.finalText };
