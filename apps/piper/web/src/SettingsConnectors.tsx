@@ -91,7 +91,14 @@ function GithubTokenForm({ connector, onChanged, onUnauthorized }: { connector: 
 					</Button>
 				) : null}
 			</div>
-			{notice ? <p className="text-sm text-muted-foreground">{notice}</p> : null}
+			{notice ? (
+					<p
+						className={notice.startsWith("保存失败") ? "text-sm text-destructive" : "text-sm text-muted-foreground"}
+						role={notice.startsWith("保存失败") ? "alert" : "status"}
+					>
+						{notice}
+					</p>
+				) : null}
 			{connector.status === "connected" ? (
 				<div className="flex flex-col gap-2">
 					<div className="flex items-center gap-2">
@@ -213,7 +220,14 @@ function WebSettingsForm({ connector, onChanged, onUnauthorized }: { connector: 
 				</div>
 				<p className="text-sm text-muted-foreground">搜索状态：{connector.searchConfigured ? "已配置，可按关键词搜索" : "未配置，暂不能搜索（不会用其他方式冒充搜索）"}</p>
 			</div>
-			{notice ? <p className="text-sm text-muted-foreground">{notice}</p> : null}
+			{notice ? (
+					<p
+						className={notice.startsWith("保存失败") ? "text-sm text-destructive" : "text-sm text-muted-foreground"}
+						role={notice.startsWith("保存失败") ? "alert" : "status"}
+					>
+						{notice}
+					</p>
+				) : null}
 		</div>
 	);
 }

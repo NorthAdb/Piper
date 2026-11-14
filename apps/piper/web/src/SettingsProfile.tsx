@@ -135,7 +135,14 @@ export function ProfileSettingsForm({ onUnauthorized }: { onUnauthorized: () => 
 							{busy ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
 							保存
 						</Button>
-						{notice ? <p className="text-sm text-muted-foreground">{notice}</p> : null}
+						{notice ? (
+					<p
+						className={notice.startsWith("保存失败") ? "text-sm text-destructive" : "text-sm text-muted-foreground"}
+						role={notice.startsWith("保存失败") ? "alert" : "status"}
+					>
+						{notice}
+					</p>
+				) : null}
 					</div>
 				</form>
 			</CardContent>

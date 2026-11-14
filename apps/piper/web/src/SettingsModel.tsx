@@ -382,7 +382,14 @@ export function ModelSettingsForm({ onSaved, onUnauthorized }: { onSaved: () => 
 							</span>
 						) : null}
 					</div>
-					{notice ? <p className="text-sm text-muted-foreground">{notice}</p> : null}
+					{notice ? (
+					<p
+						className={notice.startsWith("保存失败") ? "text-sm text-destructive" : "text-sm text-muted-foreground"}
+						role={notice.startsWith("保存失败") ? "alert" : "status"}
+					>
+						{notice}
+					</p>
+				) : null}
 				</form>
 			</CardContent>
 		</Card>

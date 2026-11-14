@@ -81,6 +81,10 @@ export function Desktop({ bot, onUnauthorized, onBotUpdated }: DesktopProps) {
 	const [memory, setMemory] = useState<{ markdown: string; aboutMe: string } | null>(null);
 	const [running, setRunning] = useState(false);
 	const [err, setErr] = useState("");
+	// 首次加载完成前不显示空态文案（假空态会让每次切 bot 都「先撒谎再改口」）
+	const [loadedRoutines, setLoadedRoutines] = useState(false);
+	const [loadedArtifacts, setLoadedArtifacts] = useState(false);
+	const [loadedMemory, setLoadedMemory] = useState(false);
 
 	const guard = useCallback(
 		(e: unknown) => {
@@ -93,20 +97,23 @@ export function Desktop({ bot, onUnauthorized, onBotUpdated }: DesktopProps) {
 	const loadRoutines = useCallback(() => {
 		listRoutines()
 			.then(setRoutines)
-			.catch(guard);
+			.catch(guard)
+			.finally(() => setLoadedRoutines(true));
 	}, [guard]);
 
 	const loadArtifacts = useCallback(() => {
 		listArtifacts(bot?.id)
 			.then(setArtifacts)
-			.catch(guard);
+			.catch(guard)
+			.finally(() => setLoadedArtifacts(true));
 	}, [bot, guard]);
 
 	const loadMemory = useCallback(() => {
 		if (!bot) return;
 		getMemory(bot.id)
 			.then((d) => setMemory({ markdown: d.markdown, aboutMe: d.aboutMe }))
-			.catch(guard);
+			.catch(guard)
+			.finally(() => setLoadedMemory(true));
 	}, [bot, guard]);
 
 	useEffect(() => {
@@ -119,6 +126,13 @@ export function Desktop({ bot, onUnauthorized, onBotUpdated }: DesktopProps) {
 		setOpenArtifact(null);
 		loadMemory();
 	}, [loadMemory]);
+
+	// 切 bot 时回到加载态，避免上一 bot 的数据闪现
+	useEffect(() => {
+		setLoadedRoutines(false);
+		setLoadedArtifacts(false);
+		setLoadedMemory(false);
+	}, [bot?.id]);
 
 	const onRunScan = async () => {
 		setRunning(true);
@@ -191,7 +205,12 @@ export function Desktop({ bot, onUnauthorized, onBotUpdated }: DesktopProps) {
 			<ScrollArea className="min-h-0 flex-1">
 				<div className="px-4 pb-4">
 					<TabsContent value="routines" className="mt-0 flex flex-col gap-3">
-						{visibleRoutines.length === 0 ? (
+						{!loadedRoutines ? (
+							<div className="animate-pulse space-y-2 pt-1" aria-label="例程加载中" role="status">
+								<div className="h-16 rounded-lg bg-muted/70" />
+								<div className="h-16 rounded-lg bg-muted/70" />
+							</div>
+						) : visibleRoutines.length === 0 ? (
 							<EmptyState icon={CalendarClockIcon}>该 bot 暂无例程</EmptyState>
 						) : null}
 						{visibleRoutines.map((r) => (
@@ -234,7 +253,12 @@ export function Desktop({ bot, onUnauthorized, onBotUpdated }: DesktopProps) {
 					</TabsContent>
 
 					<TabsContent value="artifacts" className="mt-0 flex flex-col gap-1">
-						{visibleArtifacts.length === 0 ? (
+						{!loadedArtifacts ? (
+							<div className="animate-pulse space-y-2 pt-1" aria-label="产物加载中" role="status">
+								<div className="h-10 rounded-lg bg-muted/70" />
+								<div className="h-10 rounded-lg bg-muted/70" />
+							</div>
+						) : visibleArtifacts.length === 0 ? (
 							<EmptyState icon={FileTextIcon}>该 bot 暂无产物，运行一次晨间扫描试试。</EmptyState>
 						) : null}
 						{visibleArtifacts.map((a) => {
@@ -297,7 +321,7 @@ export function Desktop({ bot, onUnauthorized, onBotUpdated }: DesktopProps) {
 								</Button>
 							</div>
 							<pre className="max-h-72 overflow-y-auto rounded-lg border bg-card p-3 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">
-								{memory?.markdown || "（暂无 memory.md）"}
+								{memory?.markdown || (loadedMemory ? "（暂无 memory.md）" : "加载中…")}
 							</pre>
 						</section>
 						<section>
@@ -306,7 +330,7 @@ export function Desktop({ bot, onUnauthorized, onBotUpdated }: DesktopProps) {
 							</h4>
 							<p className="px-1 pb-2 text-xs text-muted-foreground">全 bot 可读、仅主 bot 可写。</p>
 							<pre className="max-h-72 overflow-y-auto rounded-lg border bg-card p-3 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">
-								{memory?.aboutMe || "（暂无「关于我」）"}
+								{memory?.aboutMe || (loadedMemory ? "（暂无「关于我」）" : "加载中…")}
 							</pre>
 						</section>
 					</TabsContent>
