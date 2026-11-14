@@ -170,6 +170,8 @@ export function ChatPane({ bot, onRunningChange, onDraftConfirmed, onUnauthorize
 	// run-state 保留状态行与中止入口；run 落定后重拉一次历史让工具卡更新。
 	const [serverRunActive, setServerRunActive] = useState(false);
 	const serverRunActiveRef = useRef(false);
+	const runningRef = useRef(false);
+	runningRef.current = running;
 	const messagesRef = useRef<ChatMessage[]>([]);
 
 	useEffect(() => {
@@ -179,19 +181,13 @@ export function ChatPane({ bot, onRunningChange, onDraftConfirmed, onUnauthorize
 		return () => clearInterval(t);
 	}, [running]);
 
-	// 待批轮询（#36 审计 MINOR + 复审留项）：本端不在 running（SSE 已按
-	// 契约收尾）但服务端 run 可能还活着时——对话里有待批准工具卡、或挂
-	// 载时探到活动 run——每 3 秒问一次 run-state；run 落定（active 由真
-	// 变假）后重拉历史，工具卡从待批准切到终态。轮询同时查待批记录
-	// 状态：历史仍是 pending 时，已批准在途与真待批要分开报（复审留项：
-	// 状态行不能把正在执行说成等待批准）；没有待批卡但 run 仍活跃
-	// （例如批准后续跑还在生成）时同样保留状态行与中止入口。
+	// 最近一张待批准工具卡（状态行与卡内动作的数据源）；直播与历史还原
+	// 共用同一形状。pendingRecordStatus 来自待批记录轮询，状态行据此
+	// 分开「已批准在途」与「真待批」，不把正在执行说成等待批准。
 	const pendingToolPart = messages
 		.flatMap((m) => m.parts)
 		.filter((p): p is Extract<ChatPart, { type: "tool" }> => p.type === "tool" && p.phase === "pending")
 		.at(-1);
-	const hasPendingTool = pendingToolPart !== undefined;
-	const [watchRun, setWatchRun] = useState(false);
 	const [pendingRecordStatus, setPendingRecordStatus] = useState<string | null>(null);
 	// 待批卡内批准（P2-9 试用后修复）：按 toolCallId 索引的待批记录与
 	// 可操作集合，供 ToolCard 经 context 渲染批准 / 驳回按钮；数据与
@@ -239,62 +235,51 @@ export function ChatPane({ bot, onRunningChange, onDraftConfirmed, onUnauthorize
 		onApprove: (toolCallId) => actOnApproval(toolCallId, approveToolApproval),
 		onReject: (toolCallId) => actOnApproval(toolCallId, rejectToolApproval),
 	};
+	// 服务端 run 对账轮询（#36 审计 MINOR）：bot 挂载期间每 3 秒问一次
+	// run-state。SSE 收尾后 run 可能仍停在待批或在途执行——active 为真
+	// 时保留状态行与中止入口，并同步待批记录的可操作集合；active 由真
+	// 变假时重拉会话流水，工具卡从待批准切到终态、中止提示消失。
+	// 轮询常开、不设门：此前用 watchRun 布尔翻转当观察器，重拉 promise
+	// 受 effect 生命周期守卫，而 setWatchRun(false) 会在 promise 回来前
+	// 卸载 effect——收敛重拉永远被自己的清理函数取消，驳回/中止后的
+	// 终态只有整页刷新可见；且上一张待批卡残留时布尔不再变化，新一轮
+	// 待批会失去状态行、中止与卡内按钮全部出口。本地正在流式回合时
+	// 不重拉（避免覆盖直播中的 part），推迟到下一个 tick。
 	useEffect(() => {
-		if (hasPendingTool) setWatchRun(true);
-	}, [hasPendingTool]);
-	// 挂载时探一次：run 活跃但历史里没有待批准卡也要进轮询（复审留项）。
-	useEffect(() => {
-		let cancelled = false;
-		getRunState(bot.id)
-			.then((r) => {
-				if (!cancelled && r.active) {
-					serverRunActiveRef.current = true;
-					setServerRunActive(true);
-					setWatchRun(true);
-				}
-			})
-			.catch(() => {});
-		return () => {
-			cancelled = true;
-		};
-		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [bot.id]);
-	useEffect(() => {
-		if (running || !watchRun) return;
-		let cancelled = false;
+		let disposed = false;
 		const check = () => {
 			getRunState(bot.id)
 				.then((r) => {
-					if (cancelled) return;
+					if (disposed) return;
 					if (!r.active) {
-						if (serverRunActiveRef.current) {
-							listMessages(bot.id)
-								.then((entries) => {
-									if (!cancelled) setMessages(historyToMessages(entries));
-								})
-								.catch(() => {});
-						}
+						if (runningRef.current || !serverRunActiveRef.current) return;
 						serverRunActiveRef.current = false;
 						setServerRunActive(false);
-						setWatchRun(false);
+						void listMessages(bot.id)
+							.then((entries) => {
+								if (disposed) return;
+								setMessages(historyToMessages(entries));
+								refreshApprovals();
+							})
+							.catch(() => {});
 						return;
 					}
 					serverRunActiveRef.current = true;
 					setServerRunActive(true);
-					if (pendingToolPart) refreshApprovals();
+					if (pendingToolCallIdRef.current) refreshApprovals();
 				})
 				.catch((e: unknown) => {
-					if (!cancelled && e instanceof UnauthorizedError) onUnauthorized();
+					if (!disposed && e instanceof UnauthorizedError) onUnauthorized();
 				});
 		};
 		check();
 		const t = setInterval(check, 3000);
 		return () => {
-			cancelled = true;
+			disposed = true;
 			clearInterval(t);
 		};
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [running, watchRun, bot.id]);
+	}, [bot.id]);
 
 	const setMessages = (next: readonly ChatMessage[]) => {
 		messagesRef.current = [...next];
