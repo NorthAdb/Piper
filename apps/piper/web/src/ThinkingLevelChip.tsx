@@ -24,6 +24,8 @@ export function ThinkingLevelChip({ onUnauthorized }: { onUnauthorized: () => vo
 	const [level, setLevel] = useState<string | null>(null);
 	const [levels, setLevels] = useState<string[] | null>(null);
 	const [open, setOpen] = useState(false);
+	// 保存失败提示（P3 打磨）：挡位没变要让用户知道为什么，不再静默
+	const [saveErr, setSaveErr] = useState("");
 	const rootRef = useRef<HTMLDivElement | null>(null);
 
 	useEffect(() => {
@@ -60,9 +62,15 @@ export function ThinkingLevelChip({ onUnauthorized }: { onUnauthorized: () => vo
 			.then((v) => {
 				setLevel(v.thinkingLevel || "off");
 				setLevels(v.thinkingLevels);
+				setSaveErr("");
 			})
 			.catch((e: unknown) => {
-				if (e instanceof UnauthorizedError) onUnauthorized();
+				if (e instanceof UnauthorizedError) {
+					onUnauthorized();
+					return;
+				}
+				// 保存失败不再静默：挡位没变，用户得知道为什么
+				setSaveErr(e instanceof Error ? e.message : String(e));
 			});
 	};
 
@@ -85,7 +93,8 @@ export function ThinkingLevelChip({ onUnauthorized }: { onUnauthorized: () => vo
 				disabled={!selectable}
 				aria-expanded={open}
 				aria-label="思考挡位"
-				title={selectable ? "思考挡位" : undefined}
+				title={saveErr ? `保存失败：${saveErr}` : selectable ? "思考挡位" : undefined}
+				aria-invalid={saveErr ? true : undefined}
 				onClick={() => setOpen((v) => !v)}
 				className={cn(
 					"flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors",

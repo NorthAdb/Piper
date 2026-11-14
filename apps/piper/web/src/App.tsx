@@ -249,7 +249,7 @@ export function App() {
 								key={currentBot.id}
 								bot={currentBot}
 								onRunningChange={onRunningChange}
-								onDraftConfirmed={() => void reloadBots()}
+								onDraftConfirmed={() => void reloadBots().catch(() => {})}
 								onUnauthorized={onUnauthorized}
 							/>
 						</div>
@@ -266,7 +266,7 @@ export function App() {
 			</main>
 
 			<aside className="relative min-h-0 border-l border-sidebar-border bg-sidebar text-sidebar-foreground">
-				<Desktop bot={currentBot} onUnauthorized={onUnauthorized} onBotUpdated={() => void reloadBots()} />
+				<Desktop bot={currentBot} onUnauthorized={onUnauthorized} onBotUpdated={() => void reloadBots().catch(() => {})} />
 				<button
 					type="button"
 					aria-hidden
@@ -282,11 +282,11 @@ export function App() {
 					onClose={() => setForm({ open: false, bot: null })}
 					onSaved={(bot) => {
 						setForm({ open: false, bot: null });
-						void reloadBots(bot.id);
+						void reloadBots(bot.id).catch(() => {});
 					}}
 					onDeleted={() => {
 						setForm({ open: false, bot: null });
-						void reloadBots();
+						void reloadBots().catch(() => {});
 					}}
 				/>
 			) : null}
