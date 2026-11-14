@@ -12,7 +12,8 @@
 //   小签只做中文映射，未知 kind 原样显示，不发明接口没有的种类。
 import { ChevronDownIcon, HistoryIcon, RefreshCwIcon, SearchIcon, TriangleAlertIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { getTrace, UnauthorizedError } from "./api";
+import { getContextAssemblies, getTrace, UnauthorizedError } from "./api";
+import type { ContextAssembly } from "./api";
 import { ToolInput, ToolOutput } from "@/components/ai-elements/tool";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -32,6 +33,16 @@ const SUBKIND_LABEL: Record<string, string> = {
 	"bot-created": "创建 Bot",
 	error: "错误",
 	routine: "例程播报",
+};
+
+// 装配级中文签（与 context-assembler 的锁定顺序对应）；未知 stage 原样显示
+const STAGE_LABEL: Record<string, string> = {
+	system: "系统提示",
+	tools: "工具声明",
+	about_me: "关于我",
+	memory: "记忆",
+	history: "历史",
+	turn: "本轮",
 };
 
 // 时长条类别：模型产出（思考 + 正文）走 primary 绿，工具走弱化 amber，
@@ -222,6 +233,10 @@ export function TraceView({ bot, onUnauthorized }: TraceViewProps) {
 	const [err, setErr] = useState("");
 	const [query, setQuery] = useState("");
 	const [reloadTick, setReloadTick] = useState(0);
+	// 上下文装配记录（P3）：补充观测面——逐级 token 与裁剪明细。加载失败
+	// 不影响主轨迹，面板位置显示一行失败说明。
+	const [assemblies, setAssemblies] = useState<ContextAssembly[] | null>(null);
+	const [assemblyErr, setAssemblyErr] = useState("");
 
 	useEffect(() => {
 		let cancelled = false;
@@ -241,6 +256,26 @@ export function TraceView({ bot, onUnauthorized }: TraceViewProps) {
 				}
 				setErr(e instanceof Error ? e.message : String(e));
 				setLoading(false);
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, [bot.id, reloadTick, onUnauthorized]);
+
+	useEffect(() => {
+		let cancelled = false;
+		setAssemblyErr("");
+		getContextAssemblies(bot.id)
+			.then((d) => {
+				if (!cancelled) setAssemblies(d.assemblies);
+			})
+			.catch((e: unknown) => {
+				if (cancelled) return;
+				if (e instanceof UnauthorizedError) {
+					onUnauthorized();
+					return;
+				}
+				setAssemblyErr(e instanceof Error ? e.message : String(e));
 			});
 		return () => {
 			cancelled = true;
@@ -391,12 +426,54 @@ export function TraceView({ bot, onUnauthorized }: TraceViewProps) {
 								<TurnSection key={turn.index} turn={turn} />
 							))}
 							{query.trim() && visibleTurns.length === 0 ? (
-								<p className="py-10 text-center text-sm text-muted-foreground">没有匹配「{query.trim()}」的事件</p>
+									<p className="py-10 text-center text-sm text-muted-foreground">没有匹配「{query.trim()}」的事件</p>
+								) : null}
+							{assemblies && assemblies.length > 0 ? (
+								<section className="pt-10">
+									<h3 className="text-[13px] font-medium">上下文装配（最近 {assemblies.length} 轮）</h3>
+									<p className="pt-0.5 text-[11px] text-muted-foreground">
+										每轮请求前的逐级 token 记账：裁剪明细与缓存击穿原因在这里，数字为估算口径（字符数 / 4）。
+									</p>
+									<div className="mt-2 flex flex-col gap-2">
+										{assemblies.map((a, i) => (
+											<div key={a.sessionId ?? i} className="rounded-lg border bg-card px-3 py-2.5 text-xs">
+												<div className="flex flex-wrap items-center gap-2">
+													<span className="font-medium">{a.assembledAt ? new Date(a.assembledAt).toLocaleString() : "—"}</span>
+													{a.modelId ? (
+														<span className="rounded border px-1 py-0.5 text-[11px] text-muted-foreground">{a.modelId}</span>
+													) : null}
+													{a.budget && typeof a.budget === "object" && "tripped" in a.budget && a.budget.tripped ? (
+														<span className="text-destructive">预算已跳闸：{String(a.budget.tripped)}</span>
+													) : null}
+												</div>
+												<div className="mt-1.5 grid gap-x-6 gap-y-0.5 sm:grid-cols-2">
+													{Array.isArray(a.stages)
+														? a.stages.map((s) => (
+																<div key={s.stage} className="flex items-baseline gap-2">
+																	<span className="w-16 shrink-0 text-muted-foreground">{STAGE_LABEL[s.stage] ?? s.stage}</span>
+																	<span className="tabular-nums">
+																		{s.tokensBefore} → {s.tokensAfter} tokens
+																	</span>
+																	{s.dropped && Array.isArray(s.dropped.ids) && s.dropped.ids.length > 0 ? (
+																		<span className="text-amber-500" title={s.dropped.reason}>
+																			裁掉 {s.dropped.ids.length} 条
+																		</span>
+																	) : null}
+																	{s.cacheBreak ? <span className="text-muted-foreground">缓存击穿：{s.cacheBreak}</span> : null}
+																</div>
+															))
+														: null}
+												</div>
+											</div>
+										))}
+									</div>
+								</section>
 							) : null}
-						</>
-					)}
+							{assemblyErr ? <p className="pt-2 text-xs text-muted-foreground">上下文装配记录加载失败：{assemblyErr}</p> : null}
+							</>
+						)}
+					</div>
 				</div>
 			</div>
-		</div>
-	);
-}
+		);
+	}

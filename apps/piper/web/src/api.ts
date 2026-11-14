@@ -131,8 +131,12 @@ export async function editApprovalBody(id: string, body: string): Promise<Approv
 
 // 对话工具待批（P2-4）：批准只触发循环放行、接口不等待执行完，结果回流到
 // 对话与收件箱状态；改正文只发 body，锁定字段由服务端校验（改了回 400）
-export async function approveToolApproval(id: string): Promise<ToolApprovalItem> {
-	return (await api<{ approval: ToolApprovalItem }>(`/api/approvals/${id}/approve`, { method: "POST", body: "{}" })).approval;
+// 对话工具待批（P2-4）：批准只触发循环放行、接口不等待执行完，结果回流到
+// 对话与收件箱状态；remember 为 true 时记住授权（本会话内同工具不再询问，
+// 超额或已批准时 grantRecorded=false，批准本身照常生效）；改正文只发 body，
+// 锁定字段由服务端校验（改了回 400）
+export async function approveToolApproval(id: string, { remember = false }: { remember?: boolean } = {}): Promise<{ approval: ToolApprovalItem; grantRecorded: boolean }> {
+	return await api<{ approval: ToolApprovalItem; grantRecorded: boolean }>(`/api/approvals/${id}/approve`, { method: "POST", body: JSON.stringify({ remember }) });
 }
 
 export async function rejectToolApproval(id: string): Promise<ToolApprovalItem> {
@@ -230,16 +234,40 @@ export function getNotifications(): Promise<{ notifications: NotificationEntry[]
 	return api("/api/notifications");
 }
 
+// 上下文装配记录（P3）：轨迹页「上下文」面板的数据面——每轮请求前的
+// 逐级 token 记账、裁剪明细与预算计数快照
+export type AssemblyStage = {
+	stage: string;
+	tokensBefore: number;
+	tokensAfter: number;
+	dropped: { ids: string[]; reason: string } | null;
+	cacheBreak?: string;
+};
+
+export type ContextAssembly = {
+	sessionId: string | null;
+	modelId: string | null;
+	assembledAt: string | null;
+	stages: AssemblyStage[];
+	budget: { steps: number; tokens: number; externalCalls: number; tripped?: string; policy?: Record<string, unknown> } | null;
+};
+
+export function getContextAssemblies(botId: string): Promise<{ assemblies: ContextAssembly[] }> {
+	return api(`/api/bots/${botId}/context-assembly`);
+}
+
 export function markNotificationsRead(ids?: string[]): Promise<{ notifications: NotificationEntry[]; unread: number }> {
 	return api("/api/notifications/read", { method: "POST", body: JSON.stringify(ids ? { ids } : {}) });
 }
 
-// POST /api/chat 的 SSE 流：逐事件回调；事件形状保持后端契约（session/delta/tool/system/draft/error/done）
-export async function streamChat(botId: string, message: string, onEvent: (e: ChatEvent) => void): Promise<void> {
+// POST /api/chat 的 SSE 流：逐事件回调；事件形状保持后端契约（session/delta/tool/system/draft/error/done）。
+// signal 供前端「无响应看门狗」中止请求（流连不通时给错误卡，而不是永远转圈）。
+export async function streamChat(botId: string, message: string, onEvent: (e: ChatEvent) => void, signal?: AbortSignal): Promise<void> {
 	const res = await fetch("/api/chat", {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({ botId, message }),
+		signal,
 	});
 	if (res.status === 401) throw new UnauthorizedError();
 	if (!res.ok || !res.body) {

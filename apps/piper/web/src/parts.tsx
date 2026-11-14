@@ -108,6 +108,8 @@ export type ToolApprovalActions = {
 	actionableToolCallIds: ReadonlySet<string>;
 	busyToolCallIds: ReadonlySet<string>;
 	onApprove: (toolCallId: string) => void;
+	// 记住授权（allowAlways）：批准并执行，且本会话内同工具不再询问
+	onApproveRemember: (toolCallId: string) => void;
 	onReject: (toolCallId: string) => void;
 };
 
@@ -159,10 +161,21 @@ export const ToolCard: ToolCallMessagePartComponent<ToolArgs> = ({ toolName, arg
 							{actionable ? "待批准：这项写操作还没有执行，可直接在此批准或驳回。" : "待批准：这项写操作还没有执行。请到待批收件箱批准或驳回。"}
 						</p>
 						{actionable && approvalActions ? (
-							<div className="flex gap-2">
+							<div className="flex flex-wrap gap-2">
 								<Button type="button" size="sm" disabled={busy} onClick={() => approvalActions.onApprove(toolCallId)}>
 									<CheckIcon />
 									{busy ? "处理中…" : "批准并执行"}
+								</Button>
+								<Button
+									type="button"
+									size="sm"
+									variant="ghost"
+									disabled={busy}
+									title="本会话内该工具不再询问，后续调用直接执行"
+									onClick={() => approvalActions.onApproveRemember(toolCallId)}
+								>
+									<CheckIcon />
+									记住授权
 								</Button>
 								<Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => approvalActions.onReject(toolCallId)}>
 									<XIcon />

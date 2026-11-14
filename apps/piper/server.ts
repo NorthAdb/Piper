@@ -107,7 +107,7 @@ listArtifacts,
 readArtifact,
 readBotMemory,
 } from "./lib/store.ts";
-import { abortLiveRun, botSelfFacts, getLiveAgent, hasLiveRun, modelConfig, resumeToolApproval, streamChat, testModelConfig, trackBackgroundRun, extractDraftWithModel, extractDraftByRules, looksLikeCreateBotIntent} from "./lib/kernel.ts";
+import { abortLiveRun, botSelfFacts, getLiveAgent, hasLiveRun, modelConfig, registerCancellableRun, resumeToolApproval, streamChat, testModelConfig, trackBackgroundRun, extractDraftWithModel, extractDraftByRules, looksLikeCreateBotIntent} from "./lib/kernel.ts";
 import { isToolWriteInFlight } from "./lib/gateway.ts";
 import type { ChatEvent} from "./lib/kernel.ts";
 import { presetToolGaps, toolRegistryForBot } from "./lib/tool-registry.ts";
@@ -128,6 +128,7 @@ import { formatScheduleText, migrateScheduleFields, parseScheduleTime, profileTi
 import { createJobRuntime} from "./lib/job-runtime.ts";
 import { approveApproval, editApprovalBody, getApproval, listApprovals, listClosedApprovals, recoverInterruptedExecutions, rejectApproval, sweepExpiredFindings} from "./lib/approvals.ts";
 import { appendAudit, listAudit} from "./lib/audit.ts";
+import { grantTool } from "./lib/tool-grants.ts";
 
 const PORT = Number(process.env.PORT || 4310);
 const HOST = process.env.PIPER_HOST || "127.0.0.1";
@@ -287,13 +288,49 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
 
 	// 主 bot 建 bot：对话里识别建 bot 意图 -> 生成草案卡，未确认不落库（规格二）
 	if (bot.canManageBots && looksLikeCreateBotIntent(message)) {
-		const draft = (await extractDraftWithModel(message)) ?? extractDraftByRules(message);
-		appendSession(bot.id, { role: "system", kind: "draft", text: `生成 Bot 草案卡：${draft.name}`, draft });
-		emit("system", { kind: "draft", text: `已按你的描述生成 Bot 草案卡（来源：${draft.source === "model" ? "模型抽取" : "规则兜底"}），确认后才会创建。` });
-		emit("draft", { draft });
-		emit("done", { botId: bot.id });
-		res.end();
-		return;
+		// 抽取登记为可中止 run：模型端点卡住时「中止本轮」真正有效——此前
+		// 该路径没有活 run，中止回 { aborted: false }，用户面对永不收尾的
+		// 「正在思考」且出口全无。抽取异常不再静默回落规则兜底（那会产生
+		// 「一个」这类语义错乱的草案卡）：用户中止走中止收尾，失败/超时给
+		// 错误卡，未配置模型给明确指引。
+		const controller = new AbortController();
+		const releaseRun = registerCancellableRun(bot.id, sessionId, () => controller.abort());
+		try {
+			// 未配置模型回 null → 规则兜底（既有契约：无模型也能建 bot，
+			// 回归 13/14）；超时/端点错误由 extractDraftWithModel 上抛 → 错误卡。
+			const draft = (await extractDraftWithModel(message, controller.signal)) ?? extractDraftByRules(message);
+			if (controller.signal.aborted) {
+				appendSession(bot.id, { role: "system", kind: "run_aborted", text: "本轮已由用户中止", sessionId });
+				emit("aborted", {});
+				emit("done", { botId: bot.id });
+				responseEnded = true;
+				res.end();
+				return;
+			}
+			appendSession(bot.id, { role: "system", kind: "draft", text: `生成 Bot 草案卡：${draft.name}`, draft });
+			emit("system", { kind: "draft", text: `已按你的描述生成 Bot 草案卡（来源：${draft.source === "model" ? "模型抽取" : "规则兜底"}），确认后才会创建。` });
+			emit("draft", { draft });
+			emit("done", { botId: bot.id });
+			responseEnded = true;
+			res.end();
+			return;
+		} catch (err) {
+			if (!controller.signal.aborted) {
+				const e = err as { message?: unknown; code?: unknown };
+				const safeMessage = redact(String(e?.message ?? err)).slice(0, 300);
+				appendSession(bot.id, { role: "system", kind: "error", text: safeMessage, code: typeof e?.code === "string" ? e.code : "ERROR", sessionId });
+				emit("error", { code: typeof e?.code === "string" ? e.code : "ERROR", message: safeMessage });
+			} else {
+				appendSession(bot.id, { role: "system", kind: "run_aborted", text: "本轮已由用户中止", sessionId });
+				emit("aborted", {});
+			}
+			emit("done", { botId: bot.id });
+			responseEnded = true;
+			res.end();
+			return;
+		} finally {
+			releaseRun();
+		}
 	}
 
 	// 工具调用落盘前的深脱敏：会话 JSONL 是秘密禁入面，appendSession 只脱 text 字段，
@@ -479,6 +516,11 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
 					resolvePendingSeen();
 					notifyToolApprovalPending(bot.id, sessionId, e.toolCallId);
 				}
+			} else if (e.type === "system") {
+				// 内核侧系统提示（如上下文超窗预告）：SSE 透传并落盘，刷新后可见
+				closeThinkingSeg();
+				emitLive("system", { kind: e.kind, text: e.text });
+				appendSession(bot.id, { role: "system", kind: e.kind, text: e.text, sessionId });
 			}
 		},
 	});
@@ -653,19 +695,25 @@ function continuationPersister(botId: string, sessionId: string) {
 	};
 }
 
-function approveToolApprovalById(id: string): ToolApproval | null {
+function approveToolApprovalById(id: string, { remember = false }: { remember?: boolean } = {}): { record: ToolApproval; grantRecorded: boolean } | null {
 	const record = getToolApproval(id);
 	if (!record) return null;
 	if (record.status === "executed" || record.status === "rejected" || record.status === "cancelled" || record.status === "failed") {
 		throw conflictError(`该工具待批已关闭（当前状态 ${record.status}），不能再批准`);
 	}
+	let grantRecorded = false;
 	let current = record;
 	if (record.status === "pending") {
 		current = updateToolApproval(id, { status: "approved", error: null });
+		// 记住授权（allowAlways）：批准时可选记住，本 bot 对话内同工具后续
+		// ask 直接放行（deny 不受影响，见 tool-grants.ts 文件头）。超额记忆
+		// 被拒绝时 grantRecorded=false，本次批准照常生效。
+		grantRecorded = remember ? grantTool(record.botId, record.toolName) : false;
 		appendAudit({
 			botId: record.botId,
 			intent: toolIntentSnapshotOf(record),
 			result: "approved",
+			...(grantRecorded ? { reason: "approved_remembered" } : {}),
 			toolApprovalId: id,
 		});
 	}
@@ -697,8 +745,14 @@ function approveToolApprovalById(id: string): ToolApproval | null {
 			),
 		);
 	}
-	return current;
+	return { record: current, grantRecorded };
 }
+
+// 驳回回传文案（基座把它作为工具错误结果回喂模型，见 agent-loop 的
+// reason || "Tool execution was denied"）：写明未执行、是用户决定而
+// 非系统故障、不要原样重试——模型据此向用户收尾确认，而不是把拒绝
+// 当故障自责，或把驳回当迭代意见基于未落盘的内容继续构造。
+const TOOL_DENY_REASON = "用户驳回了这次工具调用，未执行。这是用户的决定，不是系统故障；不要原样重试，请向用户确认后续怎么做。";
 
 function rejectToolApprovalById(id: string): ToolApproval | null {
 	const record = getToolApproval(id);
@@ -726,8 +780,8 @@ function rejectToolApprovalById(id: string): ToolApproval | null {
 		const live = getLiveAgent(record.sessionId);
 		if (live) {
 			// 原 run 还停在等待上：以 deny 放行让它干净收尾（工具结果为拒绝，
-			// 本轮落盘由 handleChat 的浮动收尾补齐）。
-			trackBackgroundRun(live.resolveToolCall(record.toolCallId, { decision: "deny" }));
+				// 本轮落盘由 handleChat 的浮动收尾补齐）。
+				trackBackgroundRun(live.resolveToolCall(record.toolCallId, { decision: "deny", reason: TOOL_DENY_REASON }));
 		} else {
 			// 没有活 run：给会话补一条终态 tool 条目，免得历史里永远挂 pending。
 			appendSession(record.botId, {
@@ -1025,6 +1079,25 @@ if (sessionContextMatch && req.method === "GET") {
 	}
 	return sendJson(res, 404, { error: "该会话没有装配记录" });
 }
+// 上下文装配记录列表（P3）：该 bot 最近的装配记录（新在前，最多 10 条），
+// 供轨迹页的「上下文」面板展示逐级 token 与裁剪明细。
+const botAssemblyMatch = path.match(/^\/api\/bots\/([\w-]+)\/context-assembly$/);
+if (botAssemblyMatch && req.method === "GET") {
+	if (!getBot(botAssemblyMatch[1])) return sendJson(res, 404, { error: "bot 不存在" });
+	const assemblies = readSession(botAssemblyMatch[1])
+		.filter((e) => e.kind === "context_assembly")
+		.slice(-10)
+		.reverse();
+	return sendJson(res, 200, {
+		assemblies: assemblies.map((a) => ({
+			sessionId: typeof a.sessionId === "string" ? a.sessionId : null,
+			modelId: typeof a.modelId === "string" ? a.modelId : null,
+			assembledAt: typeof a.assembledAt === "string" ? a.assembledAt : null,
+			stages: Array.isArray(a.stages) ? a.stages : [],
+			budget: (a as { budget?: unknown }).budget ?? null,
+		})),
+	});
+}
 if (path === "/api/about-me" && req.method === "GET") return sendJson(res, 200, { markdown: readAboutMe()});
 if (path === "/api/about-me" && req.method === "PUT") {
 const body = await readBody(req);
@@ -1128,8 +1201,13 @@ if (approvalMatch[2] === "edit") {
 const edited = editToolApprovalBodyRoute(approvalMatch[1], await readBody(req));
 return edited ? sendJson(res, 200, { approval: toToolApprovalView(edited) }) : sendJson(res, 404, { error: "待批项不存在" });
 }
-const handled = approvalMatch[2] === "approve" ? approveToolApprovalById(approvalMatch[1]) : rejectToolApprovalById(approvalMatch[1]);
-return handled ? sendJson(res, 200, { approval: toToolApprovalView(handled) }) : sendJson(res, 404, { error: "待批项不存在" });
+if (approvalMatch[2] === "approve") {
+const body = await readBody(req);
+const handled = approveToolApprovalById(approvalMatch[1], { remember: body.remember === true });
+return handled ? sendJson(res, 200, { approval: toToolApprovalView(handled.record), grantRecorded: handled.grantRecorded }) : sendJson(res, 404, { error: "待批项不存在" });
+}
+const rejected = rejectToolApprovalById(approvalMatch[1]);
+return rejected ? sendJson(res, 200, { approval: toToolApprovalView(rejected) }) : sendJson(res, 404, { error: "待批项不存在" });
 }
 if (approvalMatch[2] === "approve") {
 const body = await readBody(req);

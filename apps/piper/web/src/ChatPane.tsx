@@ -214,11 +214,11 @@ export function ChatPane({ bot, onRunningChange, onDraftConfirmed, onUnauthorize
 			})
 			.catch(() => {});
 	};
-	const actOnApproval = (toolCallId: string, act: (id: string) => Promise<ToolApprovalItem>) => {
+	const actOnApproval = (toolCallId: string, act: (id: string, opts?: { remember?: boolean }) => Promise<unknown>) => {
 		const rec = approvalByCallRef.current.get(toolCallId);
 		if (!rec) return;
 		setBusyApprovalIds((prev) => new Set(prev).add(toolCallId));
-		act(rec.id)
+		Promise.resolve(act(rec.id))
 			.catch(() => {})
 			.finally(() => {
 				setBusyApprovalIds((prev) => {
@@ -233,6 +233,7 @@ export function ChatPane({ bot, onRunningChange, onDraftConfirmed, onUnauthorize
 		actionableToolCallIds: actionableIds,
 		busyToolCallIds: busyApprovalIds,
 		onApprove: (toolCallId) => actOnApproval(toolCallId, approveToolApproval),
+		onApproveRemember: (toolCallId) => actOnApproval(toolCallId, (id) => approveToolApproval(id, { remember: true })),
 		onReject: (toolCallId) => actOnApproval(toolCallId, rejectToolApproval),
 	};
 	// 服务端 run 对账轮询（#36 审计 MINOR）：bot 挂载期间每 3 秒问一次
@@ -342,9 +343,30 @@ export function ChatPane({ bot, onRunningChange, onDraftConfirmed, onUnauthorize
 		setRunning(true);
 		setRunStartedAt(Date.now());
 		onRunningChange(bot.id, true);
+		// 无响应看门狗（P3）：90 秒没有任何 SSE 事件就中断请求并给错误卡，
+		// 不让回合在黑洞端点上永远转圈。每个事件到达即续命；服务端 run
+		// 不受前端中断影响，落盘照常。
+		const controller = new AbortController();
+		let watchdog: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+			watchdog = null;
+			controller.abort();
+		}, 90_000);
+		const armWatchdog = () => {
+			if (watchdog !== null) {
+				clearTimeout(watchdog);
+				watchdog = setTimeout(() => {
+					watchdog = null;
+					controller.abort();
+				}, 90_000);
+			}
+		};
 		try {
-			await streamChat(bot.id, text, (e) => {
-				switch (e.event) {
+			await streamChat(
+				bot.id,
+				text,
+				(e) => {
+					armWatchdog();
+					switch (e.event) {
 					case "delta":
 						patchParts(asstId, (parts0) => {
 							// 正文出现即关闭当前思考段（先补记它的 durationMs）
@@ -426,10 +448,17 @@ export function ChatPane({ bot, onRunningChange, onDraftConfirmed, onUnauthorize
 					default:
 						break;
 				}
-			});
+				},
+				controller.signal,
+			);
 		} catch (err) {
 			if (err instanceof UnauthorizedError) {
 				onUnauthorized();
+			} else if (watchdog === null && controller.signal.aborted) {
+				patchParts(asstId, (parts) => [
+					...parts,
+					{ type: "error", code: "NO_RESPONSE", message: "90 秒没有任何响应，已中断。请检查模型端点后重试。" },
+				]);
 			} else {
 				patchParts(asstId, (parts) => [
 					...parts,
@@ -437,6 +466,10 @@ export function ChatPane({ bot, onRunningChange, onDraftConfirmed, onUnauthorize
 				]);
 			}
 		} finally {
+			if (watchdog !== null) {
+				clearTimeout(watchdog);
+				watchdog = null;
+			}
 			// 回合结束：仍开着的思考段补记时长；空思考段（只有空白）不留痕，
 			// 流式中出现过的头部随回合结束一并消失。
 			patchMessage(asstId, (m) => ({
@@ -512,10 +545,19 @@ export function ChatPane({ bot, onRunningChange, onDraftConfirmed, onUnauthorize
 
 	// 中止（P2-4）：调服务端中止接口，run 自己收尾（待批转取消、未开始的
 	// 调用不再执行）；本端不直接改消息状态，收尾事件仍走 SSE 回来。
+	// aborted:false 时给出本地提示（此前静默吞掉，点了毫无反应）——典型
+	// 场景是上一轮已收尾、没有可中止的 run。
 	const onAbort = () => {
-		void abortChat(bot.id).catch((e: unknown) => {
-			if (e instanceof UnauthorizedError) onUnauthorized();
-		});
+		void abortChat(bot.id)
+			.then((out) => {
+				if (out.aborted) return;
+				const last = messagesRef.current[messagesRef.current.length - 1];
+				if (!last) return;
+				patchParts(last.id, (parts) => [...parts, { type: "system", kind: "notice", text: "当前没有可中止的任务。" }]);
+			})
+			.catch((e: unknown) => {
+				if (e instanceof UnauthorizedError) onUnauthorized();
+			});
 	};
 	const elapsedSec = runStartedAt ? Math.max(0, Math.floor((tickNow - runStartedAt) / 1000)) : 0;
 
