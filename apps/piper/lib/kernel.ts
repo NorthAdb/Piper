@@ -32,10 +32,11 @@ import { redact } from "./redact.ts";
 import { APP_DIR, appendSession, getBot, readSession } from "./store.ts";
 import type { Bot, SessionEntry } from "./store.ts";
 import { PolicyEngine } from "./policy.ts";
+import { hasToolGrant } from "./tool-grants.ts";
 import { createToolApproval, findToolApprovalByToolCall, snapshotConflictReason, updateToolApproval } from "./tool-approvals.ts";
 import { GITHUB_COMMENT_TOOL_NAME } from "./github-comment.ts";
 import { agentToolsForBot } from "./tool-registry.ts";
-import { ContextAssembler, HISTORY_WINDOW_MESSAGES } from "./context-assembler.ts";
+import { COMPACTION_RESERVE_TOKENS, ContextAssembler, estimateMessageTokens, estimateTextTokens, HISTORY_WINDOW_MESSAGES } from "./context-assembler.ts";
 import { BUDGET_LIMIT_LABELS, BudgetTracker, readBudgetPolicy, withBudgetGate } from "./budget.ts";
 import { appendAudit } from "./audit.ts";
 import type { Api, ApiKeyAuth, AssistantMessage, CreateProviderOptions, Message, Model, ModelThinkingLevel, MutableModels, Provider, ProviderStreams, ToolCall, Usage } from "@earendil-works/pi-ai";
@@ -52,10 +53,13 @@ export interface ModelConfig {
 }
 
 // 流式对话的结构化事件（server.ts 的 SSE 与落盘口径都以此为准）。
+// system 是内核侧的系统提示（如上下文超窗预告），server 转发为 SSE
+// system 事件并落盘。
 export type ChatEvent =
 	| { type: "delta"; text: string }
 	| { type: "thinking"; text: string; level: string }
-	| { type: "tool"; phase: "call" | "pending" | "start" | "end"; name: string; toolCallId: string; detail: unknown };
+	| { type: "tool"; phase: "call" | "pending" | "start" | "end"; name: string; toolCallId: string; detail: unknown }
+	| { type: "system"; kind: string; text: string };
 
 export interface BotDraft {
 	name: string;
@@ -167,10 +171,16 @@ async function buildModelsAndModel(cfg: ModelConfig): Promise<{ models: MutableM
 	return { models, model, thinkingLevel };
 }
 
-// 会话流水 → 基座消息（第一轮格式转换）：只取 user/assistant 文本
-// 条目，不做窗口裁剪（裁剪的归属见下）。messages / ids / entries 逐条
-// 对齐：id = 条目在流水数组里的下标 m<index>，装配器 history 级的
-// dropped.ids 据此回指流水条目。
+// 会话流水 → 基座消息（第一轮格式转换）。user/assistant 文本之外，
+// 已终结的工具调用以文本叙述跨轮回喂：一轮的工具条目重建为一条
+// assistant 文本消息（调用了什么、参数、输出），排在该轮 assistant 正文
+// 之前——与 coding-agent 的会话重建目的相同，但不重放原生
+// toolCall/toolResult：实测部分 OpenAI 兼容端点（DeepSeek）对历史中的
+// 重放 tool_calls 会把内部模板标记当正文吐出并污染后续请求（严重时
+// 400 拒绝），文本叙述对任意服务商都是合法形状。args/输出回喂的是
+// 落盘的脱敏版本；仍待批（无终态）的调用写明未执行。messages 与 ids
+// 一一对应：id = 条目在流水数组里的下标 m<index>，叙述消息记该组首条
+// 工具条目的 id，装配器 history 级的 dropped.ids 据此回指流水条目。
 function convertHistory(history: SessionEntry[], cfg: ModelConfig): { messages: Message[]; ids: string[]; entries: SessionEntry[] } {
 	const zeroUsage: Usage = {
 		input: 0,
@@ -180,27 +190,76 @@ function convertHistory(history: SessionEntry[], cfg: ModelConfig): { messages: 
 		totalTokens: 0,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
-	const kept = history
-		.map((h, i) => ({ h, i }))
-		.filter((x): x is { h: SessionEntry & { text: string }; i: number } => (x.h.role === "user" || x.h.role === "assistant") && typeof x.h.text === "string" && Boolean(x.h.text));
-	return {
-		entries: kept.map((x) => x.h),
-		ids: kept.map((x) => `m${x.i}`),
-		messages: kept.map((x): Message =>
-			x.h.role === "user"
-				? { role: "user", content: [{ type: "text", text: x.h.text }], timestamp: Date.now() }
-				: {
-						role: "assistant",
-						content: [{ type: "text", text: x.h.text }],
-						api: "openai-completions",
-						provider: "piper",
-						model: cfg.modelId,
-						usage: zeroUsage,
-						stopReason: "stop",
-						timestamp: Date.now(),
-					},
-		),
+	// 每个工具调用认流水里最后一条（pending 先落盘、终态后补一条的
+	// 口径，与前端 historyToMessages 一致）；无 toolCallId 的条目不重建。
+	const lastToolIndex = new Map<string, number>();
+	history.forEach((e, i) => {
+		if (e.role === "tool" && e.toolCallId) lastToolIndex.set(String(e.toolCallId), i);
+	});
+	const messages: Message[] = [];
+	const ids: string[] = [];
+	const kept: Array<{ h: SessionEntry & { text: string }; i: number }> = [];
+	let pendingTools: Array<{ name: string; args: unknown; entry: SessionEntry; index: number }> = [];
+	const summarizeToolResult = (name: string, entry: SessionEntry): string => {
+		if (entry.status === "error") {
+			const detail = entry.result && typeof entry.result === "object" && !Array.isArray(entry.result) ? (entry.result as { error?: unknown }) : null;
+			const err = typeof detail?.error === "string" && detail.error ? detail.error : "未知错误";
+			return `执行失败：${err}`;
+		}
+		if (entry.status !== "complete") return "未执行完成（会话在此中止），未产生效果。";
+		const detail = entry.result && typeof entry.result === "object" && !Array.isArray(entry.result) ? (entry.result as { resultText?: unknown }) : null;
+		const outputText = typeof detail?.resultText === "string" && detail.resultText.trim() ? detail.resultText : null;
+		if (outputText) return `已执行。当时的输出：\n${outputText}`;
+		const summary = entry.result === null || entry.result === undefined ? "" : JSON.stringify(entry.result);
+		return summary ? `已执行。结果摘要：${summary}` : "已执行。";
 	};
+	// 工具组落形：一条 assistant 文本消息叙述本组全部调用，排在该轮
+	// assistant 正文之前。
+	const flushTools = (): void => {
+		if (!pendingTools.length) return;
+		const groupIndex = pendingTools[0].index;
+		const lines = pendingTools.map((t) => {
+			const argsText = t.args !== null && t.args !== undefined ? JSON.stringify(t.args) : "";
+			return `调用 ${t.name}${argsText ? `（参数 ${argsText}）` : ""}：${summarizeToolResult(t.name, t.entry)}`;
+		});
+		pendingTools = [];
+		messages.push({
+			role: "assistant",
+			content: [{ type: "text", text: `（工具调用记录）\n${lines.join("\n")}` }],
+			api: "openai-completions",
+			provider: "piper",
+			model: cfg.modelId,
+			usage: zeroUsage,
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		ids.push(`m${groupIndex}`);
+	};
+	history.forEach((e, i) => {
+		if ((e.role === "user" || e.role === "assistant") && typeof e.text === "string" && e.text) {
+			flushTools();
+			messages.push(
+				e.role === "user"
+					? { role: "user", content: [{ type: "text", text: e.text }], timestamp: Date.now() }
+					: {
+							role: "assistant",
+							content: [{ type: "text", text: e.text }],
+							api: "openai-completions",
+							provider: "piper",
+							model: cfg.modelId,
+							usage: zeroUsage,
+							stopReason: "stop",
+							timestamp: Date.now(),
+						},
+			);
+			ids.push(`m${i}`);
+			kept.push({ h: e as SessionEntry & { text: string }, i });
+		} else if (e.role === "tool" && e.toolCallId && lastToolIndex.get(String(e.toolCallId)) === i) {
+			pendingTools.push({ name: String(e.name ?? "tool"), args: e.args ?? null, entry: e, index: i });
+		}
+	});
+	flushTools();
+	return { messages, ids, entries: kept.map((x) => x.h) };
 }
 
 function toPiMessages(history: SessionEntry[], cfg: ModelConfig): Message[] {
@@ -275,9 +334,11 @@ export function botSelfFacts(bot: Bot, { runsMorningScan = false }: { runsMornin
 // 没有这层引用，整条 promise 链可能被 GC 掉，批准就再也唤不醒它。
 const liveAgents = new Map<string, Agent>();
 const backgroundRuns = new Set<Promise<unknown>>();
-// 按 bot 索引的活 run（P2-4 中止接口用）：同一 bot 同时至多一轮在跑，
-// streamChat / resumeToolApproval 在建 Agent 时登记、run 结束时按身份摘除。
-const liveRunsByBot = new Map<string, { sessionId: string; agent: Agent }>();
+// 按 bot 索引的活 run（P2-4 中止接口用）：同一 bot 同时至多一轮在跑。
+// abort 是可中止句柄——agent run 传基座 abort，草案抽取传 AbortController；
+// userAbort 标记该 run 被用户中止时应走「用户中止」结算口径（草案路径
+// 自己消费 abort 信号，不打这个标）。
+const liveRunsByBot = new Map<string, { sessionId: string; abort: () => void; userAbort?: boolean }>();
 
 export function trackBackgroundRun(promise: Promise<unknown>): void {
 	backgroundRuns.add(promise);
@@ -291,22 +352,36 @@ export function getLiveAgent(sessionId: string): Agent | null {
 	return liveAgents.get(sessionId) ?? null;
 }
 
-function registerLiveRun(botId: string, sessionId: string, agent: Agent): void {
-	liveRunsByBot.set(botId, { sessionId, agent });
+function registerLiveRun(botId: string, sessionId: string, abort: () => void, { userAbort = true }: { userAbort?: boolean } = {}): void {
+	liveRunsByBot.set(botId, { sessionId, abort, userAbort });
 }
 
-function clearLiveRun(botId: string, agent: Agent): void {
-	if (liveRunsByBot.get(botId)?.agent === agent) liveRunsByBot.delete(botId);
+// 草案抽取（handleChat 的建 bot 短路）不是 agent run，也必须可中止：
+// 模型端点卡住时「中止本轮」要有真实效果——此前该路径没有活 run，
+// 中止接口回 { aborted: false }，用户面对永不收尾的「正在思考」且出口全无。
+// 返回摘除函数：抽取结束（正常/中止/出错）时调用，不覆盖更新的 run。
+export function registerCancellableRun(botId: string, sessionId: string, abort: () => void): () => void {
+	registerLiveRun(botId, sessionId, abort, { userAbort: false });
+	return () => {
+		const entry = liveRunsByBot.get(botId);
+		if (entry?.sessionId === sessionId) liveRunsByBot.delete(botId);
+	};
 }
 
-// 中止某 bot 当前的 run（P2-4）：基座 abort 会把停在待批等待上的调用以
-// deny 结算（循环按「已取消」收尾成错误结果），正在执行的调用跑完当前这
-// 一步后其余同批调用不再开始。没有活 run 时回 { aborted: false }，不抛错。
+function clearLiveRun(botId: string, sessionId: string): void {
+	const entry = liveRunsByBot.get(botId);
+	if (entry?.sessionId === sessionId) liveRunsByBot.delete(botId);
+}
+
+// 中止某 bot 当前的 run（P2-4）：agent run 的基座 abort 会把停在待批
+// 等待上的调用以 deny 结算（循环按「已取消」收尾成错误结果），正在执行
+// 的调用跑完当前这一步后其余同批调用不再开始。没有活 run 时回
+// { aborted: false }，不抛错。
 export function abortLiveRun(botId: string): { aborted: boolean; sessionId?: string } {
 	const entry = liveRunsByBot.get(botId);
 	if (!entry) return { aborted: false };
-	userAbortedSessions.add(entry.sessionId);
-	entry.agent.abort();
+	if (entry.userAbort) userAbortedSessions.add(entry.sessionId);
+	entry.abort();
 	return { aborted: true, sessionId: entry.sessionId };
 }
 
@@ -390,6 +465,9 @@ function gateHooks(botId: string, sessionId: string) {
 				args: ctx.args && typeof ctx.args === "object" ? (ctx.args as Record<string, unknown>) : {},
 			});
 			if (decision === "deny") return { decision: "deny" as const, reason: `策略拒绝：工具 ${ctx.toolCall.name} 的本次调用不被允许` };
+			// 记住授权（allowAlways）：只把 ask 升级为 allow，deny 已在上面
+			// 返回——授权不可能翻案策略拒绝。
+			if (decision === "ask" && hasToolGrant(botId, ctx.toolCall.name)) return { decision: "allow" as const };
 			if (decision === "ask") return { decision: "ask" as const };
 			return { decision: "allow" as const };
 		},
@@ -466,7 +544,18 @@ function subscribeChatEvents(
 		} else if (event.type === "tool_execution_end") {
 			const details =
 				event.result?.details && typeof event.result.details === "object" && !Array.isArray(event.result.details) ? event.result.details : {};
-			const detail = { isError: event.isError, ...details };
+			// 工具产出的文本裁剪进落盘结果（跨轮回喂用）：details 只是摘要，
+			// 模型跨轮要靠这段才记得上一轮拿到了什么。截 4000 字并在源头
+			// 脱敏——与会话 JSONL 的秘密禁入面同一道闸。
+			const outputText = Array.isArray(event.result?.content)
+				? (event.result.content as Array<{ type?: unknown; text?: unknown }>)
+						.filter((c) => c?.type === "text" && typeof c.text === "string")
+						.map((c) => c.text as string)
+						.join("\n")
+				: "";
+			const clipped = outputText.length > 4000;
+			const resultText = outputText.trim() ? redact(clipped ? `${outputText.slice(0, 4000)}…（已截断）` : outputText) : null;
+			const detail = { isError: event.isError, ...details, ...(resultText ? { resultText } : {}) };
 			if (event.isError && typeof detail.error !== "string") {
 				const errText = Array.isArray(event.result?.content)
 					? event.result.content.find((c: any) => c?.type === "text" && typeof c.text === "string")?.text
@@ -570,6 +659,22 @@ export async function streamChat({
 	const composedSystemPrompt = assembler
 		? assembler.composeSystemPrompt({ system: systemPrompt, aboutMe: aboutMe ?? "", trailingNote: toolNote })
 		: systemPrompt + (aboutMe ? `\n\n\n${aboutMe}` : "") + toolNote;
+	// 超窗预告（P3）：请求前按装配器的估算口径把前缀（system/tools/
+	// about_me）与历史加总，超过「窗口 − 预留」就先给用户一条系统提示，
+	// 告知最早的历史会被裁剪——别等模型回 400 才知道为什么失败。
+	// 具体裁剪发生在装配器 transformContext（条数 + token 双口径）。
+	if (assembler && botId && sessionId) {
+		const prefixTokens =
+			estimateTextTokens(composedSystemPrompt) + historyMessages.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
+		const budget = model.contextWindow - COMPACTION_RESERVE_TOKENS;
+		if (prefixTokens > budget) {
+			onEvent({
+				type: "system",
+				kind: "context_overflow",
+				text: `本次上下文较长（预估约 ${prefixTokens} tokens，模型窗口 ${model.contextWindow}）：最早的历史已按预算裁剪，较早的对话细节可能不再可见。`,
+			});
+		}
+	}
 	const agent = new agentCore.Agent({
 		initialState: {
 			systemPrompt: composedSystemPrompt,
@@ -595,7 +700,7 @@ export async function streamChat({
 	const state = { finalText: "", liveText: "" };
 	const unsubscribe = subscribeChatEvents(agent, onEvent, thinkingLevel, state, sessionId);
 	if (sessionId) liveAgents.set(sessionId, agent);
-	if (botId && sessionId) registerLiveRun(botId, sessionId, agent);
+	if (botId && sessionId) registerLiveRun(botId, sessionId, () => agent.abort());
 	try {
 		await agent.prompt(message);
 	} catch (err) {
@@ -626,7 +731,7 @@ export async function streamChat({
 			}
 		}
 		if (sessionId && liveAgents.get(sessionId) === agent) liveAgents.delete(sessionId);
-		if (botId) clearLiveRun(botId, agent);
+		if (botId && sessionId) clearLiveRun(botId, sessionId);
 	}
 	if (agent.state?.errorMessage) {
 		throw consumeUserAbort(sessionId, state) ?? Object.assign(new Error(modelErrorMessage(agent.state.errorMessage)), { code: "MODEL_ERROR" });
@@ -729,12 +834,12 @@ export async function resumeToolApproval({
 		stopReason: "toolUse",
 		timestamp: Date.now(),
 	};
+	const tools = agentToolsForBot(bot, sessionId);
 	const messages: Message[] = [
 		...toPiMessages(entries.filter((e) => e.sessionId !== sessionId), cfg),
 		{ role: "user", content: [{ type: "text", text: String(userEntry.text ?? "") }], timestamp: Date.now() },
 		assistantMessage,
 	];
-	const tools = agentToolsForBot(bot, sessionId);
 	// 预算（P2-8）：续跑是新的一段 run，计数器重新起算（人工批准
 	// 本身就是一道闸）；外部工具同样经 execute 闸计数/拦截。
 	const budget = createRunBudget(botId, sessionId);
@@ -754,7 +859,7 @@ export async function resumeToolApproval({
 	const state = { finalText: "", liveText: "" };
 	const unsubscribe = subscribeChatEvents(agent, onEvent, thinkingLevel, state, sessionId);
 	liveAgents.set(sessionId, agent);
-	registerLiveRun(botId, sessionId, agent);
+	registerLiveRun(botId, sessionId, () => agent.abort());
 	try {
 		await agent.resolveToolCall(toolCallId, {
 			decision,
@@ -768,7 +873,7 @@ export async function resumeToolApproval({
 	} finally {
 		unsubscribe();
 		if (liveAgents.get(sessionId) === agent) liveAgents.delete(sessionId);
-		clearLiveRun(botId, agent);
+		clearLiveRun(botId, sessionId);
 	}
 	if (agent.state?.errorMessage) {
 		throw consumeUserAbort(sessionId, state) ?? Object.assign(new Error(modelErrorMessage(agent.state.errorMessage)), { code: "MODEL_ERROR" });
@@ -806,17 +911,27 @@ export async function testModelConfig(overrides: { apiKey?: string; baseUrl?: st
 	}
 }
 
-// 用模型从用户消息抽取 Bot 草案字段；失败返回 null，调用方走规则兜底。
-export async function extractDraftWithModel(message: string): Promise<BotDraft | null> {
+// 用模型从用户消息抽取 Bot 草案字段。带 30 秒硬超时（此前无任何超时，
+// 端点卡住时用户面对永不收尾的「正在思考」）；signal 是用户中止句柄。
+// 返回 null 仅一种情形：模型未配置——调用方走规则兜底（无模型也能建
+// bot 是既有契约，回归 13/14 钉住）。超时与端点错误不再静默回落规则
+// 兜底（那会产生「一个」这类语义错乱的草案卡）：中止原样上抛由调用方
+// 走中止收尾，其余上抛带明确文案给错误卡。
+export async function extractDraftWithModel(message: string, signal?: AbortSignal): Promise<BotDraft | null> {
 	const cfg = modelConfig();
 	if (!cfg.configured) return null;
+	const timeout = AbortSignal.timeout(30_000);
 	try {
 		const { models, model } = await buildModelsAndModel(cfg);
-		const res = await models.completeSimple(model, {
-			systemPrompt:
-				"你负责把用户的建 bot 需求抽成 JSON。只输出一个 JSON 对象，字段：name（bot 名字）、systemPrompt（职责描述，即 system prompt 主体）、tools（字符串数组，可空）、repos（GitHub 仓库 owner/repo 数组，可空）。不要输出任何其他文字。",
-			messages: [{ role: "user", content: [{ type: "text", text: message }], timestamp: Date.now() }],
-		});
+		const res = await models.completeSimple(
+			model,
+			{
+				systemPrompt:
+					"你负责把用户的建 bot 需求抽成 JSON。只输出一个 JSON 对象，字段：name（bot 名字）、systemPrompt（职责描述，即 system prompt 主体）、tools（字符串数组，可空）、repos（GitHub 仓库 owner/repo 数组，可空）。不要输出任何其他文字。",
+				messages: [{ role: "user", content: [{ type: "text", text: message }], timestamp: Date.now() }],
+			},
+			{ signal: signal ? AbortSignal.any([signal, timeout]) : timeout },
+		);
 		const text = textOf(res);
 		const m = text.match(/\{[\s\S]*\}/);
 		if (!m) return null;
@@ -831,8 +946,14 @@ export async function extractDraftWithModel(message: string): Promise<BotDraft |
 			memoryScope: "self+about-me",
 			source: "model",
 		};
-	} catch {
-		return null;
+	} catch (err) {
+		if (signal?.aborted) throw err;
+		if (timeout.aborted) {
+			throw Object.assign(new Error("草案生成超时（30 秒无响应）。请稍后重试，或直接在 Bot 列表里手动创建。"), { code: "DRAFT_TIMEOUT" });
+		}
+		throw Object.assign(new Error(`草案生成失败：${modelErrorMessage((err as { message?: unknown } | null | undefined)?.message ?? err)}`), {
+			code: "DRAFT_ERROR",
+		});
 	}
 }
 

@@ -180,6 +180,13 @@ export class ContextAssembler {
 	// prepareRequest 之后）。第一次调用时对 history 前缀做窗口裁剪并
 	// 定型 history / turn 两级记录；之后同趟调用原样返回（裁剪已生效、
 	// 不重复记账）。钩子契约：不得抛错，出错回原数组。
+	//
+	// 裁剪双口径（P3）：先按条数（保留最近 HISTORY_WINDOW_MESSAGES 条），
+	// 再按 token 收口——预算 = 窗口 − 预留 − 前缀四级（system/tools/
+	// about_me/memory）− 本轮。token 裁剪从最旧一端成对丢弃（不拆问答
+	// 配对），首条若落在 toolResult 上继续丢弃到 user/assistant 开头
+	// （厂商拒绝无前置 toolCall 的 tool 消息）。两级裁剪的 dropped.ids
+	// 合并进同一条记录，reason 分开写明。
 	async transformContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
 		try {
 			if (this.historyRecorded) return messages;
@@ -188,22 +195,51 @@ export class ContextAssembler {
 			const rest = messages.slice(this.historyCount);
 			const tokensBefore = prefix.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
 			let kept = prefix;
-			let dropped: { ids: string[]; reason: string } | null = null;
+			const keptIds = this.historyIds.slice();
+			const droppedIds: string[] = [];
+			let dropReason = "";
 			if (prefix.length > HISTORY_WINDOW_MESSAGES) {
 				const dropCount = prefix.length - HISTORY_WINDOW_MESSAGES;
-				dropped = {
-					ids: this.historyIds.slice(0, dropCount),
-					reason: `超出历史窗口（仅保留最近 ${HISTORY_WINDOW_MESSAGES} 条）`,
-				};
+				droppedIds.push(...keptIds.slice(0, dropCount));
+				dropReason = `超出历史窗口（仅保留最近 ${HISTORY_WINDOW_MESSAGES} 条）`;
 				kept = prefix.slice(dropCount);
-				this.historyDroppedCount = dropCount;
+				keptIds.splice(0, dropCount);
+				this.historyDroppedCount += dropCount;
 			}
-			const tokensAfter = kept.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
+			const turnMessage = rest.find((m) => (m as { role?: unknown }).role === "user");
+			const turnTokens = turnMessage ? estimateMessageTokens(turnMessage) : 0;
+			const prefixTokens = estimateTextTokens(this.systemText) + estimateTextTokens(this.trailingNoteText) + this.toolsTokens + estimateTextTokens(this.aboutMeText);
+			const budget = this.contextWindow - this.reserveTokens - prefixTokens - turnTokens;
+			let tokensAfter = kept.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
+			let tokenDropped = 0;
+			while (tokensAfter > budget && kept.length > 2) {
+				const removed = kept.shift();
+				const removedId = keptIds.shift();
+				if (removed) tokensAfter -= estimateMessageTokens(removed);
+				if (removedId !== undefined) {
+					droppedIds.push(removedId);
+					tokenDropped += 1;
+				}
+				while (kept.length > 0 && (kept[0] as { role?: unknown }).role === "toolResult") {
+					const removedResult = kept.shift();
+					const removedResultId = keptIds.shift();
+					if (removedResult) tokensAfter -= estimateMessageTokens(removedResult);
+					if (removedResultId !== undefined) {
+						droppedIds.push(removedResultId);
+						tokenDropped += 1;
+					}
+				}
+			}
+			this.historyDroppedCount += tokenDropped;
+			if (tokenDropped > 0) {
+				dropReason = dropReason
+					? `${dropReason}；并按 token 预算裁去最旧 ${tokenDropped} 条`
+					: `按 token 预算裁剪（窗口 − 预留 − 前缀），裁去最旧 ${tokenDropped} 条`;
+			}
+			const dropped: { ids: string[]; reason: string } | null = droppedIds.length ? { ids: droppedIds, reason: dropReason } : null;
 			const record: AssemblerStageRecord = { stage: "history", tokensBefore, tokensAfter, dropped };
 			if (tokensBefore >= this.contextWindow - this.reserveTokens) record.cacheBreak = "compact";
 			this.putRecord(record);
-			const turnMessage = rest.find((m) => (m as { role?: unknown }).role === "user");
-			const turnTokens = turnMessage ? estimateMessageTokens(turnMessage) : 0;
 			this.putRecord({ stage: "turn", tokensBefore: turnTokens, tokensAfter: turnTokens, dropped: null });
 			return [...kept, ...rest];
 		} catch {

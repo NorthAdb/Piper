@@ -13,7 +13,7 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { APP_DIR } from "./app-dir.ts";
@@ -61,6 +61,8 @@ const seenAuth: string[] = [];
 const seenSystems: string[] = [];
 // 每次模型请求里 role=user 的消息数（本轮 user 消息重复进上下文的回归断言用）
 const seenUserCounts: number[] = [];
+// 最近一次模型请求的完整消息数组（跨轮工具结果重建断言用）
+let lastRequestMessages: Array<{ role?: string; content?: unknown; tool_calls?: Array<{ id?: string; function?: { name?: string } }>; tool_call_id?: string }> = [];
 const modelStub = createServer((reqHttp, resHttp) => {
 	if (!reqHttp.url?.startsWith("/v1/chat/completions")) {
 		resHttp.statusCode = 404;
@@ -78,6 +80,7 @@ const modelStub = createServer((reqHttp, resHttp) => {
 			/* 忽略 */
 		}
 		seenUserCounts.push((body.messages ?? []).filter((m) => m.role === "user").length);
+		lastRequestMessages = (body.messages ?? []) as typeof lastRequestMessages;
 		// 抓下发给模型的 system 内容（bot 自我事实断言用）：pi-ai 按模型 compat 把
 		// 指令消息发成 role=system 或 role=developer，两者都收。string 直取，
 		// parts 数组取各 text 段拼合。
@@ -248,6 +251,57 @@ try {
 		"第二轮模型请求收到两条 user 消息（历史一轮 + 本轮一条，无重复）",
 		seenUserCounts.at(-1) === 2,
 		`实际 ${seenUserCounts.at(-1)}（历史 ${JSON.stringify(seenUserCounts)}）`,
+	);
+
+	// 跨轮工具结果重建：往会话流水追加一轮带工具调用的历史（workspace_read
+	// 对主 bot 恒物化），下一轮请求应包含 assistant 的 tool_calls 与
+	// role=tool 的结果消息——模型下一轮才知道上一轮工具拿到了什么。
+	appendFileSync(
+		join(TMP_DATA, "sessions", "piper-main.jsonl"),
+		[
+			JSON.stringify({ ts: new Date().toISOString(), role: "user", text: "看一下 notes.txt 里写了什么", sessionId: "s-seedtool" }),
+			JSON.stringify({
+				ts: new Date().toISOString(),
+				role: "tool",
+				toolCallId: "call_seed_1",
+				name: "workspace_read",
+				args: { path: "notes.txt" },
+				status: "complete",
+				result: { isError: false, path: "notes.txt", chars: 42, resultText: "第一行：暗号 blue-whale-42\n第二行：收工" },
+				seq: 1,
+				sessionId: "s-seedtool",
+			}),
+			JSON.stringify({
+				ts: new Date().toISOString(),
+				role: "assistant",
+				text: "notes.txt 的内容已经读到，共 42 个字符。",
+				sessionId: "s-seedtool",
+			}),
+			"",
+		].join("\n"),
+		"utf8",
+	);
+	const ev3 = await chatEvents("结合刚才读到的内容说一句");
+	const errEv3 = ev3.find((e) => e.event === "error");
+	// 文本叙述回喂：assistant 消息里含工具名、参数与产出文本直传
+	// （真实换行只有直传才保留，JSON 摘要会转义成 \\n）。
+	const assistantText = (m: { role?: string; content?: unknown }): string => {
+		if (m.role !== "assistant") return "";
+		if (typeof m.content === "string") return m.content;
+		if (!Array.isArray(m.content)) return "";
+		return m.content.map((p) => (p && typeof p === "object" && "text" in p ? String((p as { text?: unknown }).text ?? "") : "")).join("");
+	};
+	const narrative = lastRequestMessages.map(assistantText).find((t) => t.includes("工具调用记录") && t.includes("workspace_read"));
+	check("带工具历史的下一轮对话正常收尾（无 error 事件）", !errEv3, `err=${JSON.stringify(errEv3?.data ?? null)}`);
+	check(
+		"下一轮请求以文本叙述回喂工具调用（不重放原生 tool_calls）",
+		Boolean(narrative) && lastRequestMessages.every((m) => m.role !== "tool"),
+		`叙述=${(narrative ?? "").slice(0, 120)}`,
+	);
+	check(
+		"叙述里带产出文本 resultText 直传（非 JSON 摘要转义）",
+		Boolean(narrative && narrative.includes("blue-whale-42\n第二行：收工")),
+		`叙述=${(narrative ?? "").slice(0, 200)}`,
 	);
 	// bot 自我事实（失败可恢复切片）：真正发给模型的 system 里必须带凭据红线与
 	// 扫描取证边界——bot 再也不会在对话里向用户索要令牌，或声称能实时查 PR 状态。
