@@ -191,8 +191,21 @@ export class ContextAssembler {
 		try {
 			if (this.historyRecorded) return messages;
 			this.historyRecorded = true;
-			const prefix = messages.slice(0, this.historyCount);
-			const rest = messages.slice(this.historyCount);
+			// 前置 system 消息（基座 Agent 把 systemPrompt+tools 折进
+			// state.messages 的首条，agent.ts createMutableAgentState）不是
+			// 历史：先隔离再拼回。否则窗口以它为历史第 1 条整体错位，计数
+			// 裁剪会把它当最旧历史裁掉——system 一丢，DeepSeek 的 wire
+			// tools 随之蒸发（resolveTranscriptTools 从 transcript 的
+			// system 消息取工具集），模型拿不到 tools 参数，只能照历史里
+			// 的调用形状伪造调用文本（R14 实测：DSML 标记当正文吐出）。
+			const leading: AgentMessage[] = [];
+			let cursor = 0;
+			while (cursor < messages.length && (messages[cursor] as { role?: unknown }).role === "system") {
+				leading.push(messages[cursor]);
+				cursor += 1;
+			}
+			const prefix = messages.slice(cursor, cursor + this.historyCount);
+			const rest = messages.slice(cursor + this.historyCount);
 			const tokensBefore = prefix.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
 			let kept = prefix;
 			const keptIds = this.historyIds.slice();
@@ -241,7 +254,7 @@ export class ContextAssembler {
 			if (tokensBefore >= this.contextWindow - this.reserveTokens) record.cacheBreak = "compact";
 			this.putRecord(record);
 			this.putRecord({ stage: "turn", tokensBefore: turnTokens, tokensAfter: turnTokens, dropped: null });
-			return [...kept, ...rest];
+			return [...leading, ...kept, ...rest];
 		} catch {
 			return messages;
 		}

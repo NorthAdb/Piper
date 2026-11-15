@@ -65,10 +65,12 @@ const seenSystems: string[] = [];
 // 每次模型请求里 role=user 的消息数（本轮 user 消息重复进上下文的回归断言用）
 const seenUserCounts: number[] = [];
 // 最近一次模型请求的完整消息数组（跨轮工具结果重建断言用）
-let lastRequestMessages: Array<{ role?: string; content?: unknown; tool_calls?: Array<{ id?: string; function?: { name?: string } }>; tool_call_id?: string }> = [];
+let lastRequestMessages: Array<{ role?: string; content?: unknown; reasoning_content?: unknown; tool_calls?: Array<{ id?: string; function?: { name?: string } }>; tool_call_id?: string }> = [];
 // R13 意图调用的可编排回复（按 system 里的判定指令识别该类请求）与命中计数
 let draftResponse = "";
 let intentCalls = 0;
+// 最近一次请求的 tools 数量（长会话窗口裁剪后 system+tools 存活断言用）
+let lastRequestTools = -1;
 const modelStub = createServer((reqHttp, resHttp) => {
 	if (!reqHttp.url?.startsWith("/v1/chat/completions")) {
 		resHttp.statusCode = 404;
@@ -79,7 +81,7 @@ const modelStub = createServer((reqHttp, resHttp) => {
 	let raw = "";
 	reqHttp.on("data", (c) => (raw += c));
 	reqHttp.on("end", () => {
-		let body: { model?: string; stream?: unknown; messages?: { role?: string; content?: unknown }[] } = {};
+		let body: { model?: string; stream?: unknown; messages?: { role?: string; content?: unknown }[]; tools?: unknown[] } = {};
 		try {
 			body = JSON.parse(raw || "{}");
 		} catch {
@@ -87,6 +89,7 @@ const modelStub = createServer((reqHttp, resHttp) => {
 		}
 		seenUserCounts.push((body.messages ?? []).filter((m) => m.role === "user").length);
 		lastRequestMessages = (body.messages ?? []) as typeof lastRequestMessages;
+		lastRequestTools = (body.tools ?? []).length;
 		// 抓下发给模型的 system 内容（bot 自我事实断言用）：pi-ai 按模型 compat 把
 		// 指令消息发成 role=system 或 role=developer，两者都收。string 直取，
 		// parts 数组取各 text 段拼合。
@@ -282,6 +285,7 @@ try {
 		join(TMP_DATA, "sessions", "piper-main.jsonl"),
 		[
 			JSON.stringify({ ts: new Date().toISOString(), role: "user", text: "看一下 notes.txt 里写了什么", sessionId: "s-seedtool" }),
+			JSON.stringify({ ts: new Date().toISOString(), role: "thinking", text: "用户让我读 notes.txt，先读后答。", level: "low", seq: 0, sessionId: "s-seedtool" }),
 			JSON.stringify({
 				ts: new Date().toISOString(),
 				role: "tool",
@@ -305,25 +309,32 @@ try {
 	);
 	const ev3 = await chatEvents("结合刚才读到的内容说一句");
 	const errEv3 = ev3.find((e) => e.event === "error");
-	// 文本叙述回喂：assistant 消息里含工具名、参数与产出文本直传
-	// （真实换行只有直传才保留，JSON 摘要会转义成 \\n）。
-	const assistantText = (m: { role?: string; content?: unknown }): string => {
-		if (m.role !== "assistant") return "";
-		if (typeof m.content === "string") return m.content;
-		if (!Array.isArray(m.content)) return "";
-		return m.content.map((p) => (p && typeof p === "object" && "text" in p ? String((p as { text?: unknown }).text ?? "") : "")).join("");
-	};
-	const narrative = lastRequestMessages.map(assistantText).find((t) => t.includes("工具调用记录") && t.includes("workspace_read"));
+	// 原生重放（R14）：assistant 消息带真实 tool_calls，结果走 role:"tool"
+	// 消息（tool_call_id 配对）——与回合内形状一致，叙述模板文本不再存在。
+	const toolCallMsg = lastRequestMessages.find(
+		(m) => m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.some((tc) => tc.function?.name === "workspace_read"),
+	);
+	const toolResultMsg = lastRequestMessages.find((m) => m.role === "tool" && m.tool_call_id === "call_seed_1");
 	check("带工具历史的下一轮对话正常收尾（无 error 事件）", !errEv3, `err=${JSON.stringify(errEv3?.data ?? null)}`);
 	check(
-		"下一轮请求以文本叙述回喂工具调用（不重放原生 tool_calls）",
-		Boolean(narrative) && lastRequestMessages.every((m) => m.role !== "tool"),
-		`叙述=${(narrative ?? "").slice(0, 120)}`,
+		"下一轮请求原生重放工具调用（assistant tool_calls + role:tool 配对）",
+		Boolean(toolCallMsg) && Boolean(toolResultMsg),
+		`call=${JSON.stringify(toolCallMsg?.tool_calls ?? null).slice(0, 160)} result=${JSON.stringify(toolResultMsg?.content ?? null).slice(0, 120)}`,
 	);
 	check(
-		"叙述里带产出文本 resultText 直传（非 JSON 摘要转义）",
-		Boolean(narrative && narrative.includes("blue-whale-42\n第二行：收工")),
-		`叙述=${(narrative ?? "").slice(0, 200)}`,
+		"重放的 tool 结果直传 resultText 全文（真实换行保留）",
+		Boolean(toolResultMsg) && JSON.stringify(toolResultMsg?.content ?? "").includes("blue-whale-42\\n第二行：收工"),
+		`result=${JSON.stringify(toolResultMsg?.content ?? null).slice(0, 200)}`,
+	);
+	check(
+		"请求不再包含叙述模板文本（工具调用记录）",
+		lastRequestMessages.every((m) => !JSON.stringify(m.content ?? "").includes("工具调用记录")),
+		JSON.stringify(lastRequestMessages.map((m) => m.role)),
+	);
+	check(
+		"思考条目挂回 assistant 消息（wire reasoning_content 回传，DeepSeek 带 tools 的硬性要求）",
+		typeof toolCallMsg?.reasoning_content === "string" && String(toolCallMsg.reasoning_content).includes("先读后答"),
+		`reasoning=${JSON.stringify(toolCallMsg?.reasoning_content ?? null).slice(0, 120)}`,
 	);
 	// bot 自我事实（失败可恢复切片）：真正发给模型的 system 里必须带凭据红线与
 	// 扫描取证边界——bot 再也不会在对话里向用户索要令牌，或声称能实时查 PR 状态。
@@ -344,6 +355,38 @@ try {
 		sessionText.includes(STUB_TEXT) && !sessionText.includes(FAKE_KEY),
 		`文件存在=${existsSync(sessionFile)} 含回复=${sessionText.includes(STUB_TEXT)} 含Key=${sessionText.includes(FAKE_KEY)}`,
 	);
+
+	// ---- 长会话窗口回归（R14 根因）：历史超过 20 条窗口后，Agent 前置的
+	// system 消息（persona+tools 声明）曾被装配器当最旧历史裁掉——system
+	// 一丢，DeepSeek 的 wire tools 随之蒸发，模型只能照历史形状伪造调用。
+	// 种子 25 轮纯文本历史触发窗口裁剪，断言 wire 上 system 与 tools 都在。
+	{
+		const seedLines: string[] = [];
+		for (let i = 0; i < 25; i += 1) {
+			seedLines.push(JSON.stringify({ ts: new Date().toISOString(), role: "user", text: `填充轮 ${i}` }));
+			seedLines.push(JSON.stringify({ ts: new Date().toISOString(), role: "assistant", text: `收到 ${i}` }));
+		}
+		seedLines.push("");
+		appendFileSync(join(TMP_DATA, "sessions", "piper-main.jsonl"), seedLines.join("\n"), "utf8");
+		const evWin = await chatEvents("窗口已超长，请只回一个字");
+		const firstWire = lastRequestMessages[0];
+		check(
+			"长会话窗口裁剪后 wire 首条仍是 system（persona 未被当历史裁掉；stub 模型 compat 映射为 developer 角色）",
+			(firstWire?.role === "system" || firstWire?.role === "developer") && JSON.stringify(firstWire.content).includes("总管家"),
+			`first=${firstWire?.role} tools=${lastRequestTools} msgs=${lastRequestMessages.length}`,
+		);
+		check(
+			"长会话窗口裁剪后 tools 声明仍在请求里",
+			lastRequestTools > 0,
+			`tools=${lastRequestTools} msgs=${lastRequestMessages.length}`,
+		);
+		check(
+			"窗口数学成立（system 1 + 历史 20 + 本轮 user 1）",
+			lastRequestMessages.length === 22,
+			`msgs=${lastRequestMessages.length}`,
+		);
+		check("长会话下对话正常收尾（无 error 事件）", !evWin.some((e) => e.event === "error"), JSON.stringify(evWin.find((e) => e.event === "error")?.data ?? null));
+	}
 
 	// ---- R13 草案链路：正则预筛命中才付模型调用；模型判意图，闸门管名字 ----
 

@@ -39,7 +39,7 @@ import { agentToolsForBot } from "./tool-registry.ts";
 import { COMPACTION_RESERVE_TOKENS, ContextAssembler, estimateMessageTokens, estimateTextTokens, HISTORY_WINDOW_MESSAGES } from "./context-assembler.ts";
 import { BUDGET_LIMIT_LABELS, BudgetTracker, readBudgetPolicy, withBudgetGate } from "./budget.ts";
 import { appendAudit } from "./audit.ts";
-import type { Api, ApiKeyAuth, AssistantMessage, CreateProviderOptions, Message, Model, ModelThinkingLevel, MutableModels, Provider, ProviderStreams, ToolCall, Usage } from "@earendil-works/pi-ai";
+import type { Api, ApiKeyAuth, AssistantMessage, CreateProviderOptions, Message, Model, ModelThinkingLevel, MutableModels, Provider, ProviderStreams, StopReason, ThinkingContent, ToolCall, Usage } from "@earendil-works/pi-ai";
 import type { Agent, AgentMessage, AgentTool, AgentToolResult, ThinkingLevel as AgentThinkingLevel } from "@earendil-works/pi-agent-core";
 
 const REPO_ROOT = join(APP_DIR, "..", "..");
@@ -181,16 +181,20 @@ async function buildModelsAndModel(cfg: ModelConfig): Promise<{ models: MutableM
 	return { models, model, thinkingLevel };
 }
 
-// 会话流水 → 基座消息（第一轮格式转换）。user/assistant 文本之外，
-// 已终结的工具调用以文本叙述跨轮回喂：一轮的工具条目重建为一条
-// assistant 文本消息（调用了什么、参数、输出），排在该轮 assistant 正文
-// 之前——与 coding-agent 的会话重建目的相同，但不重放原生
-// toolCall/toolResult：实测部分 OpenAI 兼容端点（DeepSeek）对历史中的
-// 重放 tool_calls 会把内部模板标记当正文吐出并污染后续请求（严重时
-// 400 拒绝），文本叙述对任意服务商都是合法形状。args/输出回喂的是
-// 落盘的脱敏版本；仍待批（无终态）的调用写明未执行。messages 与 ids
-// 一一对应：id = 条目在流水数组里的下标 m<index>，叙述消息记该组首条
-// 工具条目的 id，装配器 history 级的 dropped.ids 据此回指流水条目。
+// 会话流水 → 基座消息（第一轮格式转换）。原生重放（R14）：一轮的工具条目
+// 重建为 assistant(toolCall 块) + 逐条 toolResult 消息，与回合内的真实消息
+// 形状一致，与 pi coding-agent 的会话重建、ZCode/DeepSeek 官方 harness 同构。
+// 思考条目（role:"thinking"）挂回下一条 assistant 消息的 thinking 块（签名
+// reasoning_content，适配器据此下发 reasoning_content——DeepSeek 官方规则：
+// 带 tools 的请求必须回传全部历史轮的思考内容，缺了 400）。call 与 result
+// 由同一处原子产出，不依赖裁剪层保证配对；pi-ai 的 transformMessages 在
+// wire 时还会兜底补缺 result。曾经放弃原生重放是因为当时的裸计数裁剪会裁
+// 出孤儿 result（DeepSeek 400，实测复现），配对保护（R10）落地且重建器
+// 原子配对后，真端点实测良构重放（非流式/流式）均 200 零泄漏。仍待批
+// （无终态）的调用如实记「未执行完成」错误结果。args/输出回喂落盘的脱敏
+// 版本。messages 与 ids 一一对应：id = 条目在流水数组里的下标 m<index>，
+// 工具组 assistant 记首条工具条目的 id，装配器 history 级的 dropped.ids
+// 据此回指流水条目。
 function convertHistory(history: SessionEntry[], cfg: ModelConfig): { messages: Message[]; ids: string[]; entries: SessionEntry[] } {
 	const zeroUsage: Usage = {
 		input: 0,
@@ -206,11 +210,9 @@ function convertHistory(history: SessionEntry[], cfg: ModelConfig): { messages: 
 	history.forEach((e, i) => {
 		if (e.role === "tool" && e.toolCallId) lastToolIndex.set(String(e.toolCallId), i);
 	});
-	const messages: Message[] = [];
-	const ids: string[] = [];
-	const kept: Array<{ h: SessionEntry & { text: string }; i: number }> = [];
-	let pendingTools: Array<{ name: string; args: unknown; entry: SessionEntry; index: number }> = [];
-	const summarizeToolResult = (name: string, entry: SessionEntry): string => {
+	// 结果文本：完成回 resultText 直传（真实换行），失败回错误原文——OpenAI
+	// wire 不携带 isError 标记，失败语义靠文本传达；无终态写明中止。
+	const toolResultText = (entry: SessionEntry): string => {
 		if (entry.status === "error") {
 			const detail = entry.result && typeof entry.result === "object" && !Array.isArray(entry.result) ? (entry.result as { error?: unknown }) : null;
 			const err = typeof detail?.error === "string" && detail.error ? detail.error : "未知错误";
@@ -219,49 +221,68 @@ function convertHistory(history: SessionEntry[], cfg: ModelConfig): { messages: 
 		if (entry.status !== "complete") return "未执行完成（会话在此中止），未产生效果。";
 		const detail = entry.result && typeof entry.result === "object" && !Array.isArray(entry.result) ? (entry.result as { resultText?: unknown }) : null;
 		const outputText = typeof detail?.resultText === "string" && detail.resultText.trim() ? detail.resultText : null;
-		if (outputText) return `已执行。当时的输出：\n${outputText}`;
+		if (outputText) return outputText;
 		const summary = entry.result === null || entry.result === undefined ? "" : JSON.stringify(entry.result);
-		return summary ? `已执行。结果摘要：${summary}` : "已执行。";
+		return summary || "（无输出）";
 	};
-	// 工具组落形：一条 assistant 文本消息叙述本组全部调用，排在该轮
-	// assistant 正文之前。
+	const messages: Message[] = [];
+	const ids: string[] = [];
+	const kept: Array<{ h: SessionEntry & { text: string }; i: number }> = [];
+	let pendingTools: Array<{ name: string; args: unknown; entry: SessionEntry; index: number }> = [];
+	let pendingThinking: ThinkingContent[] = [];
+	const assistantMessage = (content: AssistantMessage["content"], stopReason: StopReason): AssistantMessage => ({
+		role: "assistant",
+		content,
+		api: "openai-completions",
+		provider: "piper",
+		model: cfg.modelId,
+		usage: zeroUsage,
+		stopReason,
+		timestamp: Date.now(),
+	});
+	// 工具组落形：assistant 消息带本组全部 toolCall 块（思考段一并挂上），
+	// 随后逐条 toolResult——顺序即 wire 上的 user→assistant(tool_calls)→
+	// tool→…，DeepSeek/官方文档要求的形状。
 	const flushTools = (): void => {
 		if (!pendingTools.length) return;
 		const groupIndex = pendingTools[0].index;
-		const lines = pendingTools.map((t) => {
-			const argsText = t.args !== null && t.args !== undefined ? JSON.stringify(t.args) : "";
-			return `调用 ${t.name}${argsText ? `（参数 ${argsText}）` : ""}：${summarizeToolResult(t.name, t.entry)}`;
-		});
-		pendingTools = [];
-		messages.push({
-			role: "assistant",
-			content: [{ type: "text", text: `（工具调用记录）\n${lines.join("\n")}` }],
-			api: "openai-completions",
-			provider: "piper",
-			model: cfg.modelId,
-			usage: zeroUsage,
-			stopReason: "stop",
-			timestamp: Date.now(),
-		});
+		const calls: ToolCall[] = pendingTools.map((t) => ({
+			type: "toolCall",
+			id: String(t.entry.toolCallId),
+			name: t.name,
+			arguments: (t.args ?? {}) as ToolCall["arguments"],
+		}));
+		messages.push(assistantMessage([...pendingThinking, ...calls], "toolUse"));
 		ids.push(`m${groupIndex}`);
+		for (const t of pendingTools) {
+			messages.push({
+				role: "toolResult",
+				toolCallId: String(t.entry.toolCallId),
+				toolName: t.name,
+				content: [{ type: "text", text: toolResultText(t.entry) }],
+				isError: t.entry.status !== "complete",
+				timestamp: Date.now(),
+			});
+			ids.push(`m${t.index}`);
+		}
+		pendingTools = [];
+		pendingThinking = [];
 	};
 	history.forEach((e, i) => {
-		if ((e.role === "user" || e.role === "assistant") && typeof e.text === "string" && e.text) {
+		if (e.role === "thinking" && typeof e.text === "string" && e.text) {
+			// 思考段落在结果之后：工具组到此闭合（该组只挂工具前的思考），
+			// 本段归属下一条 assistant 消息。签名固定 reasoning_content，
+			// transformMessages 按 provider/api/model 同源判定放行。
+			if (pendingTools.length) flushTools();
+			pendingThinking.push({ type: "thinking", thinking: e.text, thinkingSignature: "reasoning_content" });
+		} else if ((e.role === "user" || e.role === "assistant") && typeof e.text === "string" && e.text) {
 			flushTools();
 			messages.push(
 				e.role === "user"
 					? { role: "user", content: [{ type: "text", text: e.text }], timestamp: Date.now() }
-					: {
-							role: "assistant",
-							content: [{ type: "text", text: e.text }],
-							api: "openai-completions",
-							provider: "piper",
-							model: cfg.modelId,
-							usage: zeroUsage,
-							stopReason: "stop",
-							timestamp: Date.now(),
-						},
+					: assistantMessage([...pendingThinking, { type: "text", text: e.text }], "stop"),
 			);
+			pendingThinking = [];
 			ids.push(`m${i}`);
 			kept.push({ h: e as SessionEntry & { text: string }, i });
 		} else if (e.role === "tool" && e.toolCallId && lastToolIndex.get(String(e.toolCallId)) === i) {
