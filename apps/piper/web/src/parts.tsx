@@ -260,6 +260,7 @@ export type SystemPartData = { kind: string; text: string };
 // 未知 kind 原样显示，不发明接口没有的种类。
 const SYSTEM_KIND_LABEL: Record<string, string> = {
 	draft: "草案",
+	draft_clarify: "草案澄清",
 	"bot-created": "创建 Bot",
 	error: "错误",
 	routine: "例程播报",

@@ -82,7 +82,8 @@
 // draft {draft} Bot 草案卡：{name, systemPrompt, tools, repos, memoryScope, source}
 // error {code, message} code=MODEL_NOT_CONFIGURED 时 message 明确写「未配置模型」
 // system {kind, text} 内核系统提示（context_overflow 超窗预告、budget_trip 熔断），
-//   透传并落盘（P3）
+//   透传并落盘（P3）；草案链路还有 draft_clarify（R13：意图明确但名字/职责
+//   不合格时请用户补充，不出垃圾草案卡）
 // aborted {} 本轮被用户中止（含草案抽取路径的中止；P2-9 起有，此前漏记）
 // done {botId} 本轮结束
 import { createServer} from "node:http";
@@ -297,19 +298,20 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
 	emit("session", { botId: bot.id, sessionId });
 	appendSession(bot.id, { role: "user", text: message, sessionId });
 
-	// 主 bot 建 bot：对话里识别建 bot 意图 -> 生成草案卡，未确认不落库（规格二）
+	// 主 bot 建 bot（R13 两段式）：正则预筛命中才进抽取——绝大多数消息被这个
+	// 廉价关键词测试挡在门外，命中者花一次轻量模型调用判意图+抽草案。模型判
+	// create=false（提问、只是打听）→ 不 return，落回下方普通对话回合，不再像
+	// 旧版那样一弹正则就劫持整轮弹卡。意图明确但名字过不了质量闸门 → 澄清消息，
+	// 不出垃圾卡。抽取登记为可中止 run：模型端点卡住时「中止本轮」真正有效；
+	// 异常不回落规则兜底（配置了模型还出「一个」这类卡就是倒退），用户中止走
+	// 中止收尾，失败/超时给错误卡；未配置模型回 null → 规则兜底（既有契约：
+	// 无模型也能建 bot，回归 13/14）。
+	const DRAFT_CLARIFY_TEXT = "看起来你想建一个新的 bot，但我没抽到足够的信息。请告诉我 bot 的名字和主要职责，我再把草案卡发给你。";
 	if (bot.canManageBots && looksLikeCreateBotIntent(message)) {
-		// 抽取登记为可中止 run：模型端点卡住时「中止本轮」真正有效——此前
-		// 该路径没有活 run，中止回 { aborted: false }，用户面对永不收尾的
-		// 「正在思考」且出口全无。抽取异常不再静默回落规则兜底（那会产生
-		// 「一个」这类语义错乱的草案卡）：用户中止走中止收尾，失败/超时给
-		// 错误卡，未配置模型给明确指引。
 		const controller = new AbortController();
 		const releaseRun = registerCancellableRun(bot.id, sessionId, () => controller.abort());
 		try {
-			// 未配置模型回 null → 规则兜底（既有契约：无模型也能建 bot，
-			// 回归 13/14）；超时/端点错误由 extractDraftWithModel 上抛 → 错误卡。
-			const draft = (await extractDraftWithModel(message, controller.signal)) ?? extractDraftByRules(message);
+			const intent = await extractDraftWithModel(message, controller.signal);
 			if (controller.signal.aborted) {
 				appendSession(bot.id, { role: "system", kind: "run_aborted", text: "本轮已由用户中止", sessionId });
 				emit("aborted", {});
@@ -318,13 +320,36 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
 				res.end();
 				return;
 			}
-			appendSession(bot.id, { role: "system", kind: "draft", text: `生成 Bot 草案卡：${draft.name}`, draft });
-			emit("system", { kind: "draft", text: `已按你的描述生成 Bot 草案卡（来源：${draft.source === "model" ? "模型抽取" : "规则兜底"}），确认后才会创建。` });
-			emit("draft", { draft });
-			emit("done", { botId: bot.id });
-			responseEnded = true;
-			res.end();
-			return;
+			if (intent === null) {
+				const draft = extractDraftByRules(message);
+				appendSession(bot.id, { role: "system", kind: "draft", text: `生成 Bot 草案卡：${draft.name}`, draft });
+				emit("system", { kind: "draft", text: "未配置模型，草案由规则兜底抽取，确认后才会创建。" });
+				emit("draft", { draft });
+				emit("done", { botId: bot.id });
+				responseEnded = true;
+				res.end();
+				return;
+			}
+			if (intent.create && intent.draft) {
+				appendSession(bot.id, { role: "system", kind: "draft", text: `生成 Bot 草案卡：${intent.draft.name}`, draft: intent.draft });
+				emit("system", { kind: "draft", text: "已按你的描述生成 Bot 草案卡（来源：模型抽取），确认后才会创建。" });
+				emit("draft", { draft: intent.draft });
+				emit("done", { botId: bot.id });
+				responseEnded = true;
+				res.end();
+				return;
+			}
+			if (intent.create && !intent.draft) {
+				// 意图明确但草案不合格（名字语义空泛/缺职责）：请用户补充，不弹垃圾卡
+				appendSession(bot.id, { role: "system", kind: "draft_clarify", text: DRAFT_CLARIFY_TEXT, sessionId });
+				emit("system", { kind: "draft_clarify", text: DRAFT_CLARIFY_TEXT });
+				emit("done", { botId: bot.id });
+				responseEnded = true;
+				res.end();
+				return;
+			}
+			// intent.create === false：模型判定不是建 bot 请求——本轮按普通对话走
+			//（用户消息已在流水里，径直落出本块进入下方正常回合）。
 		} catch (err) {
 			if (!controller.signal.aborted) {
 				const e = err as { message?: unknown; code?: unknown };

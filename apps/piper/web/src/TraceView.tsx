@@ -30,6 +30,7 @@ const KIND_LABEL: Record<string, string> = {
 
 const SUBKIND_LABEL: Record<string, string> = {
 	draft: "草案",
+	draft_clarify: "草案澄清",
 	"bot-created": "创建 Bot",
 	error: "错误",
 	routine: "例程播报",

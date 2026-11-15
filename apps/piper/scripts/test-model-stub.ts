@@ -7,7 +7,10 @@
 //   - 失败分类可区分：端点不通 → SSE error code 为 MODEL_ERROR（不是 BASE_NOT_BUILT、
 //     也不是 MODEL_NOT_CONFIGURED），测试连接的 error 文本不含「基座未构建」；
 //   - 清除 Key 后对话回 MODEL_NOT_CONFIGURED；
-//   - 发给模型的 system 含 bot 自我事实（凭据红线 + 扫描取证边界，失败可恢复切片）。
+//   - 发给模型的 system 含 bot 自我事实（凭据红线 + 扫描取证边界，失败可恢复切片）；
+//   - R13 草案链路：意图调用（非流式，system 带判定指令）回可编排的 draftResponse
+//     —— create=false 落回普通对话、垃圾名字出澄清不出卡、合格名字出 source=model
+//     草案卡、无 JSON 契约违例给 DRAFT_ERROR（不静默回落规则兜底）。
 // 隔离：server 子进程带 PIPER_DATA_DIR 临时目录、PIPER_GITHUB_API_BASE 本地桩，
 // 与用户真实 data/ 无关；结束清理临时目录。
 import { spawn } from "node:child_process";
@@ -63,6 +66,9 @@ const seenSystems: string[] = [];
 const seenUserCounts: number[] = [];
 // 最近一次模型请求的完整消息数组（跨轮工具结果重建断言用）
 let lastRequestMessages: Array<{ role?: string; content?: unknown; tool_calls?: Array<{ id?: string; function?: { name?: string } }>; tool_call_id?: string }> = [];
+// R13 意图调用的可编排回复（按 system 里的判定指令识别该类请求）与命中计数
+let draftResponse = "";
+let intentCalls = 0;
 const modelStub = createServer((reqHttp, resHttp) => {
 	if (!reqHttp.url?.startsWith("/v1/chat/completions")) {
 		resHttp.statusCode = 404;
@@ -96,16 +102,32 @@ const modelStub = createServer((reqHttp, resHttp) => {
 			}
 		}
 		const model = body.model || "stub-model";
+		const chunk = (delta: Record<string, unknown>, finishReason: string | null = null) =>
+			`data: ${JSON.stringify({
+				id: "chatcmpl-stub",
+				object: "chat.completion.chunk",
+				created: 1762732800,
+				model,
+				choices: [{ index: 0, delta, finish_reason: finishReason }],
+			})}\n\n`;
+		// R13 意图调用（system 带判定指令）：回 draftResponse。pi-ai 的
+		// completeSimple 线上同样走 SSE 流式（buildParams 硬编码 stream:true），
+		// 所以不能按 stream 字段区分，按 system 内容识别；测试连接的 ping
+		// system 不含指令，不落入此支。
+		const intentSystem = (body.messages ?? [])
+			.filter((m) => m.role === "system" || m.role === "developer")
+			.map((m) => (typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p) => (p && typeof p === "object" && "text" in p ? String((p as { text?: unknown }).text ?? "") : "")).join("") : ""))
+			.join("\n");
+		if (intentSystem.includes("新建 bot」请求")) {
+			intentCalls += 1;
+			resHttp.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+			resHttp.write(chunk({ role: "assistant", content: draftResponse }));
+			resHttp.write(chunk({}, "stop"));
+			resHttp.end("data: [DONE]\n\n");
+			return;
+		}
 		if (body.stream) {
 			resHttp.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
-			const chunk = (delta: Record<string, unknown>, finishReason: string | null = null) =>
-				`data: ${JSON.stringify({
-					id: "chatcmpl-stub",
-					object: "chat.completion.chunk",
-					created: 1762732800,
-					model,
-					choices: [{ index: 0, delta, finish_reason: finishReason }],
-				})}\n\n`;
 			resHttp.write(chunk({ role: "assistant" }));
 			for (const part of STUB_TEXT_PARTS) resHttp.write(chunk({ content: part }));
 			resHttp.write(chunk({}, "stop"));
@@ -321,6 +343,56 @@ try {
 		"会话 JSONL 含助手回复全文且不含 Key 全文",
 		sessionText.includes(STUB_TEXT) && !sessionText.includes(FAKE_KEY),
 		`文件存在=${existsSync(sessionFile)} 含回复=${sessionText.includes(STUB_TEXT)} 含Key=${sessionText.includes(FAKE_KEY)}`,
+	);
+
+	// ---- R13 草案链路：正则预筛命中才付模型调用；模型判意图，闸门管名字 ----
+
+	// 问句：命中正则预筛、意图调用发生，但模型判 create=false → 落回普通对话
+	//（正常流式回复），不再像旧版那样劫持整轮弹卡。
+	draftResponse = JSON.stringify({ create: false });
+	const evQ = await chatEvents("我想创建一个bot，可以吗？");
+	const draftQ = evQ.find((e) => e.event === "draft");
+	const errQ = evQ.find((e) => e.event === "error");
+	const deltasQ = evQ.filter((e) => e.event === "delta");
+	const joinedQ = deltasQ.map((e) => e.data?.text ?? "").join("");
+	check(
+		"R13 问句模型判 create=false：意图调用发生、无 draft/error、回合有正常流式回复",
+		intentCalls >= 1 && !draftQ && !errQ && deltasQ.length >= 2 && joinedQ === STUB_TEXT,
+		`intentCalls=${intentCalls} draft=${JSON.stringify(draftQ?.data)} err=${JSON.stringify(errQ?.data)} deltas=${deltasQ.length}`,
+	);
+
+	// 垃圾名字：模型判 create=true 但名字语义空泛（「一个」）→ 澄清消息，不出卡
+	draftResponse = JSON.stringify({ create: true, name: "一个", systemPrompt: "帮用户打理日常", tools: [], repos: [] });
+	const evG = await chatEvents("帮我创建一个bot");
+	const sysG = evG.find((e) => e.event === "system" && e.data?.kind === "draft_clarify");
+	const draftG = evG.find((e) => e.event === "draft");
+	const errG = evG.find((e) => e.event === "error");
+	check(
+		"R13 垃圾名字（一个）出 draft_clarify 澄清消息、不出草案卡",
+		Boolean(sysG) && !draftG && !errG && String(sysG?.data?.text ?? "").includes("名字"),
+		`sys=${JSON.stringify(sysG?.data)} draft=${JSON.stringify(draftG?.data)} err=${JSON.stringify(errG?.data)}`,
+	);
+
+	// 合格名字：意图明确且名字过闸 → 草案卡 source=model
+	draftResponse = JSON.stringify({ create: true, name: "监控站", systemPrompt: "盯住绑定的仓库并汇报异常", tools: [], repos: [] });
+	const evD = await chatEvents("帮我创建叫监控站的bot");
+	const draftD = evD.find((e) => e.event === "draft");
+	const errD = evD.find((e) => e.event === "error");
+	check(
+		"R13 合格名字出草案卡 name=监控站 source=model",
+		draftD?.data?.draft?.name === "监控站" && draftD?.data?.draft?.source === "model" && !errD,
+		`draft=${JSON.stringify(draftD?.data)} err=${JSON.stringify(errD?.data)}`,
+	);
+
+	// 契约违例：模型没按判定指令输出 JSON → DRAFT_ERROR 错误卡（不静默当作
+	// 无意图——那会悄悄弄死草案功能，也不回落规则兜底）。
+	draftResponse = "这不是 JSON。";
+	const evBad = await chatEvents("创建bot");
+	const errBad = evBad.find((e) => e.event === "error");
+	check(
+		"R13 模型输出无 JSON 给 DRAFT_ERROR 错误卡（不静默回落规则兜底）",
+		errBad?.data?.code === "DRAFT_ERROR",
+		`err=${JSON.stringify(errBad?.data)}`,
 	);
 
 	// 失败分类一：端点不通（死端口）→ 测试连接 error 不含「基座未构建」，对话 error code 为 MODEL_ERROR

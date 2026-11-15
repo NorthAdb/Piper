@@ -70,6 +70,16 @@ export interface BotDraft {
 	source: string;
 }
 
+// 模型判意图 + 抽草案的一体结果（R13）：
+//   - create=false：模型判定不是建 bot 请求（提问、闲聊、只是打听能不能建）
+//     ——调用方把回合落回普通对话，不再像旧版那样一弹正则就劫持出卡；
+//   - draft 非空：意图明确且字段过了名字质量闸门，出草案卡；
+//   - draft 为空：意图明确但草案不合格（名字语义空泛/缺职责描述）——调用方
+//     发澄清消息，不出垃圾卡。
+// extractDraftWithModel 返回 null 仍只有一种情形：模型未配置——规则兜底
+// 只留给该路径（无模型也能建 bot 是既有契约，回归 13/14 钉住）。
+export type DraftIntentResult = { create: false } | { create: true; draft: BotDraft } | { create: true; draft: null };
+
 export function modelConfig(): ModelConfig {
 	const saved = readModelSettingsFile();
 	const apiKey = saved.apiKey || process.env.PIPER_MODEL_API_KEY || process.env.OPENAI_API_KEY || "";
@@ -943,13 +953,13 @@ export async function testModelConfig(overrides: { apiKey?: string; baseUrl?: st
 	}
 }
 
-// 用模型从用户消息抽取 Bot 草案字段。带 30 秒硬超时（此前无任何超时，
-// 端点卡住时用户面对永不收尾的「正在思考」）；signal 是用户中止句柄。
-// 返回 null 仅一种情形：模型未配置——调用方走规则兜底（无模型也能建
-// bot 是既有契约，回归 13/14 钉住）。超时与端点错误不再静默回落规则
-// 兜底（那会产生「一个」这类语义错乱的草案卡）：中止原样上抛由调用方
-// 走中止收尾，其余上抛带明确文案给错误卡。
-export async function extractDraftWithModel(message: string, signal?: AbortSignal): Promise<BotDraft | null> {
+// 用模型判「是否真的要建 bot」并抽取草案字段，一次调用两个作用。带 30 秒
+// 硬超时（端点卡住时用户面对永不收尾的「正在思考」）；signal 是用户中止句柄。
+// 返回 null 仅一种情形：模型未配置——调用方走规则兜底（无模型也能建 bot 是
+// 既有契约，回归 13/14 钉住）。create=false 是模型对意图的否定判定：调用方
+// 把回合落回普通对话。超时与端点错误上抛带明确文案给错误卡，不静默回落
+// 规则兜底（配置了模型还出「一个」这类语义错乱的草案卡就是倒退）。
+export async function extractDraftWithModel(message: string, signal?: AbortSignal): Promise<DraftIntentResult | null> {
 	const cfg = modelConfig();
 	if (!cfg.configured) return null;
 	const timeout = AbortSignal.timeout(30_000);
@@ -959,24 +969,35 @@ export async function extractDraftWithModel(message: string, signal?: AbortSigna
 			model,
 			{
 				systemPrompt:
-					"你负责把用户的建 bot 需求抽成 JSON。只输出一个 JSON 对象，字段：name（bot 名字）、systemPrompt（职责描述，即 system prompt 主体）、tools（字符串数组，可空）、repos（GitHub 仓库 owner/repo 数组，可空）。不要输出任何其他文字。",
+					"你负责判断用户这条消息是否为「新建 bot」请求，并抽取草案。只输出一个 JSON 对象，不要输出任何其他文字。不是建 bot 请求（日常提问、闲聊、只是打听能不能建 bot 或询问建 bot 流程）时输出 {\"create\": false}。用户明确要求现在就建一个 bot 时输出 {\"create\": true, \"name\": \"bot 名字\", \"systemPrompt\": \"职责描述（即 system prompt 主体）\", \"tools\": [\"工具名\"], \"repos\": [\"owner/repo\"]}，tools 与 repos 没有就给空数组。",
 				messages: [{ role: "user", content: [{ type: "text", text: message }], timestamp: Date.now() }],
 			},
 			{ signal: signal ? AbortSignal.any([signal, timeout]) : timeout },
 		);
 		const text = textOf(res);
 		const m = text.match(/\{[\s\S]*\}/);
-		if (!m) return null;
+		// 模型没按契约给 JSON：可见错误，不静默当作「无意图」（那会悄悄弄死草案
+		// 功能），也不回落规则抽取。JSON.parse 失败同走外层 catch 的 DRAFT_ERROR。
+		if (!m) {
+			throw Object.assign(new Error("模型没有按要求输出判定结果（未找到 JSON），请重试。"), { code: "DRAFT_ERROR" });
+		}
 		// 模型输出是外部数据：JSON 形状在下方逐字段收窄后才组装草案。
 		const parsed: any = JSON.parse(m[0]);
-		if (!parsed.name || !parsed.systemPrompt) return null;
+		if (parsed.create !== true) return { create: false };
+		// 意图明确但字段不可用（名字过不了闸门 / 缺职责描述）→ draft:null，
+		// 调用方发澄清消息，不出垃圾卡。
+		const name = gateDraftName(parsed.name);
+		if (!name || !parsed.systemPrompt) return { create: true, draft: null };
 		return {
-			name: String(parsed.name).slice(0, 60),
-			systemPrompt: String(parsed.systemPrompt),
-			tools: Array.isArray(parsed.tools) ? parsed.tools.map(String) : [],
-			repos: Array.isArray(parsed.repos) ? parsed.repos.map(String) : [],
-			memoryScope: "self+about-me",
-			source: "model",
+			create: true,
+			draft: {
+				name,
+				systemPrompt: String(parsed.systemPrompt),
+				tools: Array.isArray(parsed.tools) ? parsed.tools.map(String) : [],
+				repos: Array.isArray(parsed.repos) ? parsed.repos.map(String) : [],
+				memoryScope: "self+about-me",
+				source: "model",
+			},
 		};
 	} catch (err) {
 		if (signal?.aborted) throw err;
@@ -989,7 +1010,25 @@ export async function extractDraftWithModel(message: string, signal?: AbortSigna
 	}
 }
 
-// 规则兜底抽取：识别「创建 bot / 创建一个 X bot / 名叫 X」等说法。
+// 名字质量闸门（R13）：模型从「创建一个 bot」这类话里真会抽出「一个」「新 Bot」
+// 这类语义空泛的名字，直接弹卡就是垃圾卡。剥掉量词前缀再判：「一个监控站」剥成
+// 「监控站」算合格；剥完不足 2 字或整名命中停用词表即不合格（返回 null，调用方
+// 发澄清消息）。停用词整名匹配，不伤「仓库助手」这类含词合法名。
+const DRAFT_NAME_STOP = new Set(["一个", "新 bot", "新bot", "bot", "机器人", "助手"]);
+
+export function gateDraftName(name: unknown): string | null {
+	const stripped = String(name ?? "")
+		.trim()
+		.replace(/^(一个|一种|一台|一位|某个|某|新的?|这个)\s*/, "")
+		.trim();
+	if (stripped.length < 2) return null;
+	if (DRAFT_NAME_STOP.has(stripped.toLowerCase())) return null;
+	return stripped.slice(0, 60);
+}
+
+// 规则兜底抽取：识别「创建 bot / 创建一个 X bot / 名叫 X」等说法。R13 起只
+// 服务于未配置模型路径（配置了模型时 create=false 由模型判定、字段不合格走
+// 澄清消息，不再回落到这里出语义错乱的卡）。行为不变，标签明确标 rules。
 export function extractDraftByRules(message: unknown): BotDraft {
 	const text = String(message);
 	let name: string | null = null;
@@ -1019,6 +1058,9 @@ export function extractDraftByRules(message: unknown): BotDraft {
 	};
 }
 
+// 廉价正则预筛（R13 保留）：只负责「这句话值得花一次模型调用去判意图」，
+// 宁可放过（正则命中但模型判 create=false 的消息落回普通对话，只多一次轻量
+// 调用），判意图的最终裁决权在模型。
 export function looksLikeCreateBotIntent(message: unknown): boolean {
 	const t = String(message);
 	return /(创建|新建|建一?个|加一?个).{0,12}(bot|Bot|BOT|机器人)/.test(t) || /(bot|Bot|BOT|机器人).{0,8}(创建|新建)/.test(t);
