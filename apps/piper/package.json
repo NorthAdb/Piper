@@ -46,7 +46,7 @@
     "check": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
     "regression": "node dist/scripts/regression.js",
     "regression:live": "node dist/scripts/regression-live.js",
-    "test": "npm run build:web && npm run build:server && npm run check && npm run test:findings && npm run test:scan && npm run test:pr-review && npm run test:schedule && npm run test:gateway && npm run test:tool-gateway && npm run test:intervention && npm run test:tool-registry && npm run test:tool-config && npm run test:context-assembler && npm run test:jobs && npm run test:budget && npm run test:workspace && npm run test:recovery && npm run test:listen && npm run test:badtz && npm run test:secrets && npm run test:model-stub && npm run test:model-providers && npm run test:r10 && npm run test:webfetch && npm run test:trace && npm run eval:scan && npm run regression",
+    "test": "npm run build:web && npm run build:server && npm run check && npm run test:findings && npm run test:scan && npm run test:pr-review && npm run test:schedule && npm run test:gateway && npm run test:tool-gateway && npm run test:intervention && npm run test:tool-registry && npm run test:tool-config && npm run test:session-cache && npm run test:context-assembler && npm run test:jobs && npm run test:budget && npm run test:workspace && npm run test:recovery && npm run test:listen && npm run test:badtz && npm run test:secrets && npm run test:model-stub && npm run test:model-providers && npm run test:r10 && npm run test:webfetch && npm run test:trace && npm run eval:scan && npm run regression",
     "test:findings": "node dist/scripts/test-findings.js",
     "test:scan": "node dist/scripts/test-scan.js",
     "test:pr-review": "node dist/scripts/test-pr-review.js",
@@ -71,7 +71,8 @@
     "test:context-assembler": "node dist/scripts/test-context-assembler.js",
     "test:jobs": "node dist/scripts/test-jobs.js",
     "test:budget": "node dist/scripts/test-budget.js",
-    "test:tool-config": "node dist/scripts/test-tool-config.js"
+    "test:tool-config": "node dist/scripts/test-tool-config.js",
+    "test:session-cache": "node dist/scripts/test-session-cache.js"
   },
   "type": "module",
   "version": "0.1.0"

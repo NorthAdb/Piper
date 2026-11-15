@@ -7,7 +7,7 @@
 //   artifacts/<id>.md         产物（Markdown），文件头注释里带结构化元数据
 //   routines.json             routine 定义 + 上次运行结果
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, readdirSync, renameSync, rmSync, lstatSync, readlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, readdirSync, renameSync, rmSync, lstatSync, readlinkSync, statSync } from "node:fs";
 import type { Stats, WriteFileOptions } from "node:fs";
 import { join, dirname, resolve, sep, parse, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -479,28 +479,60 @@ function sessionFile(botId: string): string {
 	return join(DATA_DIR, "sessions", `${botId}.jsonl`);
 }
 
+// 会话内存缓存（R12）：磁盘只做追加，读取驻内存——成熟 harness 的同款架构
+//（pi coding-agent 的 session-manager、chat-demo 的会话存储）。缓存带期望文件
+// 大小作指纹：readSession 先 stat，大小对得上才走缓存（全量解析省掉），对不上
+// 即有外部写者（手改 JSONL、测试种子直写文件），全量重读并刷新指纹。自己的
+// 追加按写入字节数推进期望值，缓存不因自己的写而失效。会话流水只追加、无截断
+// 路径，大小指纹对「同尺寸改写」的病理性手改检不出（接受：数据目录进程锁保证
+// 单进程写，正常情况没有并发写者）。缓存的条目是落盘对象本身：readSession 返回
+// 的数组由消费方只读使用（filter/slice/序列化），不做原地修改——推入的对象一经
+// 缓存即视为不可变。文件不存在记 size 0，首次创建（自己的或外部的）都会触发重读。
+const sessionCache = new Map<string, { entries: SessionEntry[]; size: number }>();
+
 export function appendSession(botId: string, entry: SessionEntry): void {
 	ensureDir(join(DATA_DIR, "sessions"));
 	// 会话 JSONL 是秘密禁入面（切片共同约束）：text 落盘前统一脱敏（R7），厂商错误
 	// 回显 Key、用户误粘贴的令牌都不进流水。draft 等结构化字段不走文本脱敏。
 	const safe = typeof entry?.text === "string" ? { ...entry, text: redact(entry.text) } : entry;
-	appendFileSync(sessionFile(botId), JSON.stringify({ ts: new Date().toISOString(), ...safe }) + "\n", "utf8");
+	const stamped: SessionEntry = { ts: new Date().toISOString(), ...safe };
+	const line = JSON.stringify(stamped) + "\n";
+	appendFileSync(sessionFile(botId), line, "utf8");
+	// 缓存未加载时留给首次 readSession 全量读（含这条），两条路径不交叉漏项。
+	const cached = sessionCache.get(botId);
+	if (cached) {
+		cached.entries.push(stamped);
+		cached.size += Buffer.byteLength(line, "utf8");
+	}
 }
 
 export function readSession(botId: string): SessionEntry[] {
 	const file = sessionFile(botId);
-	if (!existsSync(file)) return [];
-	return readFileSync(file, "utf8")
-		.split("\n")
-		.filter(Boolean)
-		.map((line) => {
-			try {
-				return JSON.parse(line);
-			} catch {
-				return null;
-			}
-		})
-		.filter((e): e is SessionEntry => Boolean(e));
+	let size = 0;
+	try {
+		size = statSync(file).size;
+	} catch {
+		/* 文件不存在：按 0 与缓存指纹比对 */
+	}
+	const cached = sessionCache.get(botId);
+	if (cached && cached.size === size) return cached.entries;
+	const entries: SessionEntry[] =
+		size > 0
+			? (readFileSync(file, "utf8")
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => {
+					try {
+						return JSON.parse(line) as SessionEntry;
+					} catch {
+						// 尾行写一半（进程中断）不完整：静默跳过，与磁盘口径一致
+						return null;
+					}
+				})
+				.filter((e): e is SessionEntry => Boolean(e)))
+			: [];
+	sessionCache.set(botId, { entries, size });
+	return entries;
 }
 
 // ---------- routines ----------
