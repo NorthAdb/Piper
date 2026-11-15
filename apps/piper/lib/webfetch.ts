@@ -18,6 +18,7 @@ import type { RequestOptions } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { promisify } from "node:util";
+import type { WebSearchBackend } from "./settings.ts";
 
 const dnsLookup = promisify(dnsLookupCallback);
 
@@ -297,16 +298,20 @@ function extractVisibleText(body: string, contentType: unknown): string {
 		.trim();
 }
 
-// ---------- 网页搜索（web.search）：仅在用户配置了搜索端点与密钥时调用 ----------
-// 端点契约（README 有说明）：GET <endpoint>?q=<关键词>，请求头带
+// ---------- 网页搜索（web.search）：连接器配置的自定义服务，或 DeepSeek 自动兜底 ----------
+// generic 端点契约（README 有说明）：GET <endpoint>?q=<关键词>，请求头带
 // Authorization: Bearer <密钥>；期望 JSON 里有 results/data/items 数组，
 // 每项取 title/name、url/link、snippet/description/content 中先出现的字段。
-// 搜索端点是用户自己配置的可信服务（和模型端点同类），不走 web.fetch 的
-// SSRF 校验；但响应大小与条数仍设上限，错误文本不回显密钥。
+// deepseek 分支：官方 Search API（POST /v1/tools/search），body {query, count}，
+// 响应 results[] 里 summary 是给模型读的（约 600-800 字），优先于 UI 向的 snippet。
+// 搜索端点是用户配置（或模型厂商官方）的可信服务（和模型端点同类），不走
+// web.fetch 的 SSRF 校验；但响应大小与条数仍设上限，错误文本不回显密钥。
 export async function webSearch(
 	query: unknown,
-	{ endpoint, apiKey }: { endpoint: string; apiKey: string },
+	config: WebSearchBackend,
 ): Promise<Array<{ title: string; url: string; snippet: string }>> {
+	if (config.kind === "deepseek") return webSearchDeepseek(String(query), config);
+	const { endpoint, apiKey } = config;
 	const url = new URL(endpoint);
 	url.searchParams.set("q", String(query));
 	let res: Response;
@@ -335,6 +340,43 @@ export async function webSearch(
 		title: String(item?.title ?? item?.name ?? "").slice(0, 200),
 		url: String(item?.url ?? item?.link ?? "").slice(0, 500),
 		snippet: String(item?.snippet ?? item?.description ?? item?.content ?? "").slice(0, 500),
+	}));
+	if (!items.length) throw Object.assign(new Error("搜索没有返回结果"), { code: "WEB_SEARCH_FAILED" });
+	return items;
+}
+
+// DeepSeek 官方 Search API 分支：query 官方上限 128 字符（支持 site:/-site:/引号
+// 短语），count 取 8（工具口径"前几条"）；summary 优先——它就是写给模型读的。
+async function webSearchDeepseek(
+	query: string,
+	{ endpoint, apiKey }: { endpoint: string; apiKey: string },
+): Promise<Array<{ title: string; url: string; snippet: string }>> {
+	let res: Response;
+	try {
+		res = await fetch(endpoint, {
+			method: "POST",
+			headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", Accept: "application/json" },
+			body: JSON.stringify({ query: query.trim().slice(0, 128), count: 8 }),
+			signal: AbortSignal.timeout(WEB_FETCH_TIMEOUT_MS),
+		});
+	} catch {
+		throw Object.assign(new Error("搜索失败：网络错误"), { code: "WEB_SEARCH_FAILED" });
+	}
+	if (!res.ok) throw Object.assign(new Error(`搜索失败：服务返回 HTTP ${res.status}`), { code: "WEB_SEARCH_FAILED" });
+	const raw = await res.text();
+	if (raw.length > WEB_FETCH_MAX_DOWNLOAD_BYTES) throw Object.assign(new Error("搜索失败：服务返回内容过大"), { code: "WEB_SEARCH_FAILED" });
+	// DeepSeek 官方服务的 JSON 形状按文档契约逐字段取用（any 边界）。
+	let parsed: any;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		throw Object.assign(new Error("搜索失败：服务返回了无法解析的结果"), { code: "WEB_SEARCH_FAILED" });
+	}
+	const list = Array.isArray(parsed?.results) ? parsed.results : [];
+	const items = list.slice(0, 8).map((item: any) => ({
+		title: String(item?.title ?? "").slice(0, 200),
+		url: String(item?.url ?? "").slice(0, 500),
+		snippet: String(item?.summary || item?.snippet || "").slice(0, 800),
 	}));
 	if (!items.length) throw Object.assign(new Error("搜索没有返回结果"), { code: "WEB_SEARCH_FAILED" });
 	return items;

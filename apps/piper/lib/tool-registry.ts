@@ -14,6 +14,7 @@
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { webFetch, webSearch } from "./webfetch.ts";
 import { webFetchEnabled, webSearchConfig, webToolBots } from "./settings.ts";
+import type { WebSearchBackend } from "./settings.ts";
 import { redact } from "./redact.ts";
 import type { Bot } from "./store.ts";
 import { presetBotById } from "./store.ts";
@@ -90,7 +91,7 @@ function buildWebFetchTool(): AgentTool<any> {
 	};
 }
 
-function buildWebSearchTool(search: { endpoint: string; apiKey: string }): AgentTool<any> {
+function buildWebSearchTool(search: WebSearchBackend): AgentTool<any> {
 	return {
 		name: WEB_SEARCH_TOOL_NAME,
 		label: "搜索网页",
@@ -198,9 +199,10 @@ export function toolRegistryForBot(bot: Bot): ToolRegistryItem[] {
 	// 网页工具：实现常在；未启用 / 未配置 / bot 不在可用范围时是
 	// deferred（页签可见、写明未提供给模型），不进 offered。
 	const fetchTool = buildWebFetchTool();
-	const searchTool = buildWebSearchTool(webSearchConfig() ?? { endpoint: "", apiKey: "" });
+	const searchBackend = webSearchConfig();
+	const searchTool = buildWebSearchTool(searchBackend ?? { kind: "generic", endpoint: "", apiKey: "" });
 	const fetchOffered = webFetchInScope(bot);
-	const searchOffered = fetchOffered && webSearchConfig() !== null;
+	const searchOffered = fetchOffered && searchBackend !== null;
 	items.push(applyUserConfig({
 		name: fetchTool.name,
 		label: fetchTool.label,

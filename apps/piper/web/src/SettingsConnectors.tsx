@@ -186,7 +186,7 @@ function WebSettingsForm({ connector, onChanged, onUnauthorized }: { connector: 
 				</Button>
 			</div>
 			<div className="flex flex-col gap-2">
-				<Label htmlFor="web-search-endpoint">搜索端点（可选，填了还需密钥才启用搜索）</Label>
+				<Label htmlFor="web-search-endpoint">搜索端点（可选；不填时 DeepSeek 模型自动用官方搜索）</Label>
 				<Input
 					id="web-search-endpoint"
 					type="url"
@@ -218,7 +218,14 @@ function WebSettingsForm({ connector, onChanged, onUnauthorized }: { connector: 
 						</Button>
 					) : null}
 				</div>
-				<p className="text-sm text-muted-foreground">搜索状态：{connector.searchConfigured ? "已配置，可按关键词搜索" : "未配置，暂不能搜索（不会用其他方式冒充搜索）"}</p>
+				<p className="text-sm text-muted-foreground">
+					搜索状态：
+					{connector.searchBackend === "deepseek"
+						? "自动（DeepSeek 官方搜索，复用模型密钥）"
+						: connector.searchConfigured
+							? "已配置自定义端点，可按关键词搜索"
+							: "未配置，暂不能搜索（不会用其他方式冒充搜索）"}
+				</p>
 			</div>
 			{notice ? (
 					<p

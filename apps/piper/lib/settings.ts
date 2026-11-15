@@ -43,6 +43,8 @@ export interface Connector {
 	tokenHint?: string;
 	fetchEnabled?: boolean;
 	searchConfigured?: boolean;
+	// 搜索来源：generic=自定义端点，deepseek=模型厂商自动兜底；null=不可用
+	searchBackend?: "generic" | "deepseek" | null;
 	searchEndpoint?: string;
 	searchKeyHint?: string;
 }
@@ -228,13 +230,37 @@ export function webFetchEnabled(): boolean {
 	return readWebSettingsFile().fetchEnabled === true;
 }
 
-// 搜索配置：端点与密钥都齐才算可用，缺一即未配置（工具不注册、对话里如实说没有）。
-export function webSearchConfig(): { endpoint: string; apiKey: string } | null {
+// 搜索后端：generic = 连接器配置的自定义搜索服务（GET ?q= 契约）；deepseek =
+// 模型端点是 DeepSeek 时的官方 Search API（POST /v1/tools/search，复用模型密钥，
+// 零额外配置）。连接器的显式完整配置优先于自动兜底；模型端点非 DeepSeek 且
+// 未显式配置时回 null（工具不注册，对话里如实说没有）。
+export type WebSearchBackend =
+	| { kind: "generic"; endpoint: string; apiKey: string }
+	| { kind: "deepseek"; endpoint: string; apiKey: string };
+
+// DeepSeek 官方 Search API 路径（POST；契约见 lib/webfetch.ts 的 deepseek 分支）。
+const DEEPSEEK_SEARCH_ENDPOINT = "https://api.deepseek.com/v1/tools/search";
+
+export function webSearchConfig(): WebSearchBackend | null {
 	const saved = readWebSettingsFile();
 	const endpoint = typeof saved.searchEndpoint === "string" ? saved.searchEndpoint.trim() : "";
 	const apiKey = typeof saved.searchApiKey === "string" ? saved.searchApiKey : "";
-	if (!endpoint || !apiKey) return null;
-	return { endpoint, apiKey };
+	if (endpoint && apiKey) return { kind: "generic", endpoint, apiKey };
+	// 自动兜底：模型端点落在 DeepSeek 官方域且模型 Key 已配置，就复用它调官方
+	// Search API——用户不再需要为搜索单独配一个服务。与 modelConfig() 同一
+	// 合并口径（设置文件优先、环境变量兜底）。
+	const model = readModelSettingsFile();
+	const modelKey = model.apiKey || process.env.PIPER_MODEL_API_KEY || process.env.OPENAI_API_KEY || "";
+	const baseUrl = model.baseUrl || process.env.PIPER_MODEL_BASE_URL || "";
+	if (!modelKey || !baseUrl) return null;
+	let host = "";
+	try {
+		host = new URL(baseUrl).host;
+	} catch {
+		return null;
+	}
+	if (host !== "api.deepseek.com") return null;
+	return { kind: "deepseek", endpoint: DEEPSEEK_SEARCH_ENDPOINT, apiKey: modelKey };
 }
 
 // 网页查询的可用范围：默认只有主 bot；其他 bot 须在自己的 tools 里声明
@@ -276,14 +302,19 @@ export function listConnectors(): Connector[] {
 			status: web.fetchEnabled ? "connected" : "unconfigured",
 			statusNote: web.fetchEnabled
 				? `已启用：可用范围内的 bot 可只读抓取公开网页（超时 10 秒、单页最多 1 MB、引用文本最多 8000 字），本机 / 私网 / 元数据地址一律拒绝。${
-						web.search ? "搜索已配置，可按关键词搜索。" : "搜索尚未配置：在下方填入搜索端点与密钥后可用。"
+						web.search
+							? web.search.kind === "deepseek"
+								? "搜索已按 DeepSeek 官方 Search API 自动可用（复用模型密钥）；也可在下方填自定义搜索端点与密钥覆盖。"
+								: "搜索已配置（自定义端点），可按关键词搜索。"
+							: "搜索尚未可用：模型端点非 DeepSeek 时，需在下方填入搜索端点与密钥。"
 					}`
-				: "尚未启用：启用后可用范围内的 bot 可只读抓取公开网页（带超时与体积上限，本机 / 私网 / 元数据地址一律拒绝）。搜索需另行配置搜索端点与密钥后才可用。",
+				: "尚未启用：启用后可用范围内的 bot 可只读抓取公开网页（带超时与体积上限，本机 / 私网 / 元数据地址一律拒绝）。搜索在启用抓取后按 DeepSeek 自动兜底或自定义端点可用。",
 			bots: webToolBots(),
 			access: "read",
 			configurable: true,
 			fetchEnabled: web.fetchEnabled,
 			searchConfigured: Boolean(web.search),
+			searchBackend: web.search?.kind ?? null,
 			searchEndpoint: web.search?.endpoint ?? "",
 			searchKeyHint: web.search ? secretHint(web.search.apiKey) : "",
 		},

@@ -25,7 +25,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { isThinkingLevel, readModelSettingsFile } from "./settings.ts";
+import { isThinkingLevel, readModelSettingsFile, readProfileSettings } from "./settings.ts";
 import type { ThinkingLevel } from "./settings.ts";
 import { getCatalogModel, resolveModelProviderId } from "./model-providers.ts";
 import { redact } from "./redact.ts";
@@ -36,7 +36,7 @@ import { hasToolGrant } from "./tool-grants.ts";
 import { createToolApproval, findToolApprovalByToolCall, snapshotConflictReason, updateToolApproval } from "./tool-approvals.ts";
 import { GITHUB_COMMENT_TOOL_NAME } from "./github-comment.ts";
 import { agentToolsForBot } from "./tool-registry.ts";
-import { COMPACTION_RESERVE_TOKENS, ContextAssembler, estimateMessageTokens, estimateTextTokens, HISTORY_WINDOW_MESSAGES } from "./context-assembler.ts";
+import { COMPACTION_RESERVE_TOKENS, ContextAssembler, dropLeadingOrphanToolResults, estimateMessageTokens, estimateTextTokens, HISTORY_WINDOW_MESSAGES } from "./context-assembler.ts";
 import { BUDGET_LIMIT_LABELS, BudgetTracker, readBudgetPolicy, withBudgetGate } from "./budget.ts";
 import { appendAudit } from "./audit.ts";
 import type { Api, ApiKeyAuth, AssistantMessage, CreateProviderOptions, Message, Model, ModelThinkingLevel, MutableModels, Provider, ProviderStreams, StopReason, ThinkingContent, ToolCall, Usage } from "@earendil-works/pi-ai";
@@ -294,7 +294,9 @@ function convertHistory(history: SessionEntry[], cfg: ModelConfig): { messages: 
 }
 
 function toPiMessages(history: SessionEntry[], cfg: ModelConfig): Message[] {
-	return convertHistory(history, cfg).messages.slice(-HISTORY_WINDOW_MESSAGES);
+	// 窗口切片的配对守卫见 dropLeadingOrphanToolResults：原生重放后一轮两条，
+	// 切片边界可能落在 assistant(toolCall) 与 toolResult 之间。
+	return dropLeadingOrphanToolResults(convertHistory(history, cfg).messages.slice(-HISTORY_WINDOW_MESSAGES));
 }
 
 // 上一轮装配记录里的模型（P2-6 换模型检测）：入参 history 是本轮开始
@@ -340,9 +342,14 @@ export function modelErrorMessage(raw: unknown): string {
 // 取证边界、凭据红线。
 export function botSelfFacts(bot: Bot, { runsMorningScan = false }: { runsMorningScan?: boolean } = {}): string {
 	const repos = bot.repos ?? [];
+	// 当前日期与时区（DeepSeek 建-chatbot 指南的用户元信息口径）：模型不知道
+	// 今天几号，「最近/明天」这类表述全靠猜——按基础资料的时区现算注入。
+	const tz = readProfileSettings().timezone;
+	const today = new Intl.DateTimeFormat("zh-CN", { timeZone: tz, dateStyle: "full" }).format(new Date());
 	const lines = [
 		"## 关于你自己（系统事实，以本段为准）",
 		`- 你是 Piper 里的 bot「${bot.name}」。`,
+		`- 今天是 ${today}（时区 ${tz}）。涉及「今天/明天/最近几天」等时间表述时以此为准。`,
 		repos.length
 			? `- 你绑定的 GitHub 仓库是：${repos.join("、")}。被问到你能看哪些仓库时，按这份清单回答。`
 			: "- 你当前没有绑定任何 GitHub 仓库。被问到时如实说未绑定，不要编造仓库名。",
@@ -718,7 +725,7 @@ export async function streamChat({
 		initialState: {
 			systemPrompt: composedSystemPrompt,
 			model,
-			messages: assembler ? historyMessages : converted.messages.slice(-HISTORY_WINDOW_MESSAGES),
+			messages: assembler ? historyMessages : dropLeadingOrphanToolResults(converted.messages.slice(-HISTORY_WINDOW_MESSAGES)),
 			tools: gatedTools,
 			thinkingLevel,
 		},

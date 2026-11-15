@@ -86,6 +86,16 @@ export function estimateMessageTokens(message: AgentMessage): number {
 	return Math.ceil(messageChars(message) / CHARS_PER_TOKEN);
 }
 
+// 窗口边界的配对守卫（三处共用）：原生重放后一轮是 assistant(toolCall)+
+// toolResult 两条，任何窗口切片都可能正落在两之间——首条若是 toolResult
+// 继续丢弃到 user/assistant 开头（厂商拒绝无前置 toolCall 的孤儿 tool 消息，
+// R14 真端点实测 400）。
+export function dropLeadingOrphanToolResults<T extends { role?: unknown }>(messages: T[]): T[] {
+	const out = messages.slice();
+	while (out.length > 0 && (out[0] as { role?: unknown }).role === "toolResult") out.shift();
+	return out;
+}
+
 export interface ContextAssemblerOptions {
 	sessionId: string;
 	modelId: string;
@@ -213,11 +223,12 @@ export class ContextAssembler {
 			let dropReason = "";
 			if (prefix.length > HISTORY_WINDOW_MESSAGES) {
 				const dropCount = prefix.length - HISTORY_WINDOW_MESSAGES;
-				droppedIds.push(...keptIds.slice(0, dropCount));
 				dropReason = `超出历史窗口（仅保留最近 ${HISTORY_WINDOW_MESSAGES} 条）`;
-				kept = prefix.slice(dropCount);
-				keptIds.splice(0, dropCount);
-				this.historyDroppedCount += dropCount;
+				kept = dropLeadingOrphanToolResults(prefix.slice(dropCount));
+				const extraDropped = prefix.length - dropCount - kept.length;
+				droppedIds.push(...keptIds.slice(0, dropCount + extraDropped));
+				keptIds.splice(0, dropCount + extraDropped);
+				this.historyDroppedCount += dropCount + extraDropped;
 			}
 			const turnMessage = rest.find((m) => (m as { role?: unknown }).role === "user");
 			const turnTokens = turnMessage ? estimateMessageTokens(turnMessage) : 0;

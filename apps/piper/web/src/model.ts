@@ -133,9 +133,11 @@ export type Connector = {
 	access: string;
 	configurable: boolean;
 	tokenHint?: string;
-	// 网页查询卡专属（L0-6）：抓取开关、搜索是否已配置、端点与密钥末四位掩码
+	// 网页查询卡专属（L0-6）：抓取开关、搜索是否已配置、来源（generic=自定义端点，
+	// deepseek=模型厂商自动兜底）、端点与密钥末四位掩码
 	fetchEnabled?: boolean;
 	searchConfigured?: boolean;
+	searchBackend?: "generic" | "deepseek" | null;
 	searchEndpoint?: string;
 	searchKeyHint?: string;
 };

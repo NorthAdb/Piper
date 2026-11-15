@@ -720,6 +720,74 @@ try {
 		directErr || `names=${JSON.stringify(directToolNames)}`,
 	);
 
+	// ---- DeepSeek 搜索自动兜底（进程内）：连接器显式配置优先，模型端点是
+	// DeepSeek 官方域时复用模型密钥走官方 Search API，webSearch 的 deepseek
+	// 分支 POST /v1/tools/search 且 summary 优先于 snippet。 ----
+	{
+		process.env.PIPER_DATA_DIR = TMP_DATA;
+		const settings = await import("../lib/settings.ts");
+		const { webSearch } = await import("../lib/webfetch.ts");
+		// 起点清场：无自定义搜索、模型端点 DeepSeek + Key → 自动兜底生效
+		settings.saveWebSettingsFile({ searchEndpoint: "", searchApiKey: "" });
+		settings.saveModelSettingsFile({ baseUrl: "https://api.deepseek.com", apiKey: MODEL_KEY });
+		const auto = settings.webSearchConfig();
+		check(
+			"模型端点为 DeepSeek 且未配自定义搜索时自动兜底（复用模型密钥，官方 Search API 路径）",
+			auto?.kind === "deepseek" && auto.endpoint === "https://api.deepseek.com/v1/tools/search" && auto.apiKey === MODEL_KEY,
+			`实际 ${JSON.stringify(auto)}`,
+		);
+		// 显式完整配置优先于兜底
+		settings.saveWebSettingsFile({ searchEndpoint: "https://search.example.com/q", searchApiKey: "generic-key-123" });
+		const generic = settings.webSearchConfig();
+		check(
+			"连接器显式完整配置优先于 DeepSeek 兜底",
+			generic?.kind === "generic" && generic.endpoint === "https://search.example.com/q" && generic.apiKey === "generic-key-123",
+			`实际 ${JSON.stringify(generic)}`,
+		);
+		// 非官方 DeepSeek 域且无显式配置 → null（对话里如实说没有）
+		settings.saveWebSettingsFile({ searchEndpoint: "", searchApiKey: "" });
+		settings.saveModelSettingsFile({ baseUrl: "https://api.openai.com/v1", apiKey: MODEL_KEY });
+		check("模型端点非 DeepSeek 且未显式配置时 webSearchConfig 为 null", settings.webSearchConfig() === null, `实际 ${JSON.stringify(settings.webSearchConfig())}`);
+		settings.saveModelSettingsFile({ baseUrl: "https://api.deepseek.com", apiKey: MODEL_KEY });
+		// deepseek 分支实调：本地桩 POST /v1/tools/search，验 body/鉴权/summary 优先
+		let searchStubSeen: { auth: string; body: string } = { auth: "", body: "" };
+		const searchStub = createServer((reqHttp, resHttp) => {
+			let raw = "";
+			reqHttp.on("data", (c) => (raw += c));
+			reqHttp.on("end", () => {
+				searchStubSeen = { auth: reqHttp.headers.authorization ?? "", body: raw };
+				resHttp.setHeader("Content-Type", "application/json");
+				resHttp.end(
+					JSON.stringify({
+						results: [
+							{ title: "结果一", url: "https://a.example.com/1", snippet: "UI 向短摘要", summary: "模型向长摘要（应优先）", rerank_score: 2.1 },
+							{ title: "结果二", url: "https://a.example.com/2", snippet: "只有 snippet 的结果" },
+						],
+					}),
+				);
+			});
+		});
+		await new Promise<void>((r) => {
+			searchStub.listen(0, "127.0.0.1", () => r());
+		});
+		const stubPort = (searchStub.address() as AddressInfo).port;
+		const ds = await webSearch("DeepSeek 搜索契约验证", { kind: "deepseek", endpoint: `http://127.0.0.1:${stubPort}/v1/tools/search`, apiKey: MODEL_KEY });
+		const stubBody = JSON.parse(searchStubSeen.body || "{}");
+		check(
+			"deepseek 分支 POST body 带 query/count 且 Bearer 鉴权",
+			stubBody.query === "DeepSeek 搜索契约验证" && stubBody.count === 8 && searchStubSeen.auth === `Bearer ${MODEL_KEY}`,
+			`body=${searchStubSeen.body.slice(0, 140)} auth=${searchStubSeen.auth}`,
+		);
+		check(
+			"deepseek 分支结果 summary 优先于 snippet、两条齐全",
+			ds.length === 2 && ds[0]?.snippet === "模型向长摘要（应优先）" && ds[1]?.snippet === "只有 snippet 的结果" && ds[0]?.url === "https://a.example.com/1",
+			`实际 ${JSON.stringify(ds)}`,
+		);
+		const long = await webSearch("长".repeat(200), { kind: "deepseek", endpoint: `http://127.0.0.1:${stubPort}/v1/tools/search`, apiKey: MODEL_KEY });
+		check("deepseek 分支 query 截到官方 128 字上限", JSON.parse(searchStubSeen.body || "{}").query.length === 128, `len=${JSON.parse(searchStubSeen.body || "{}").query.length}`);
+		searchStub.close();
+	}
+
 	// 非法搜索端点被拒
 	const badPut = await req("/api/settings/connectors/web", { method: "PUT", body: JSON.stringify({ searchEndpoint: "ftp://example.com/x" }) });
 	check("搜索端点非 http/https 时 PUT 回 400", badPut.status === 400, `实际 ${badPut.status}`);

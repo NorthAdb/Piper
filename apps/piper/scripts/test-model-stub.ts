@@ -346,6 +346,11 @@ try {
 			allSystems.includes("没有直接查询 GitHub 的工具"),
 		`system 段数=${seenSystems.length}`,
 	);
+	check(
+		"发给模型的 system 含当前日期与用户时区（用户元信息口径，「今天/明天」不再靠猜）",
+		allSystems.includes("今天是") && allSystems.includes("时区 Asia/"),
+		`system 段数=${seenSystems.length}`,
+	);
 
 	// 会话 JSONL：落了助手文本、不含 Key 全文
 	const sessionFile = join(TMP_DATA, "sessions", "piper-main.jsonl");
